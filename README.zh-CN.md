@@ -51,6 +51,23 @@ zig-cache stats
 
 **默认保留旧缓存。** 未执行接管时，首次托管构建要重新生成本地缓存，短期占用可能升高。常规回收不会处理项目里的 `.zig-cache`、Zig 全局缓存、下载的依赖或 `zig-out`。使用 `std.testing.tmpDir` 的测试仍可能留下空的 `.zig-cache/tmp`。
 
+### 避免首次构建产生第二份缓存
+
+```sh
+export ZCACHE_EXISTING=preserve
+zig-cache doctor ~/work/apps/example
+zig-cache doctor                      # 当前项目
+zig-cache build
+```
+
+`doctor [目录]` 按项目目录、Zig 版本及 worktree 配置查找缓存，显示原生和托管目录、逻辑容量及默认构建方式。它不注册项目，也不会刷新最后使用时间。项目内的子目录使用最近的 `build.zig`。两份缓存同时存在时会提示，内容可能不同，工具不会合并或移除原生目录。
+
+默认 `managed` 保持原有行为。可选的 `preserve` 允许逐个项目接入。它同样适用于通过 shell 函数调用的 `zig build`、`zig test` 和其他支持的命令。
+
+- 当前项目有非空的原生 `.zig-cache` 且没有对应托管目录时，直接运行原生 Zig，沿用编译器自己的缓存规则，不登记项目、不触发自动回收。此时 `trace` 会提示先接管。
+- 新项目和只有空目录或零字节文件的缓存正常托管。接管后或已有托管目录时优先使用托管目录，即使编辑器再次创建 `.zig-cache`。整项回收或还原后会重新判断。
+- 需要迁移时先停止构建，预览 `zig-cache adopt`。也可用 `ZCACHE_EXISTING=managed zig-cache build` 临时选择托管。显式的 `--cache-dir` 和 `ZIG_LOCAL_CACHE_DIR` 始终优先。
+
 ## 接管项目已有的缓存
 
 如果项目里已有可信、可以重新生成的 `.zig-cache`，请在**首次托管构建之前**接管。先停止可能写入该缓存的 Zig 构建、监听进程和编辑器任务。原生工具可以在本工具的锁之外启动新任务。
@@ -237,6 +254,7 @@ ZCACHE_AUTO_GC=off zig-cache build     # 本次只构建并记录历史
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `ZCACHE_HOME` | `~/.cache/zig-managed` | 私有目录的绝对路径，实际缓存位于 `v1/<key>/local` |
+| `ZCACHE_EXISTING` | `managed` | 设为 `preserve` 可让尚未托管且已有原生缓存的项目继续用原生 Zig |
 | `ZCACHE_AUTO_GC` | `auto` | `auto` 定期检查，`always` 每次成功构建都尝试回收，`off` 只允许手动回收 |
 | `ZCACHE_MAX_MIB` | `2048` | 托管本地缓存的总预算，单位 MiB，必须为正整数 |
 | `ZCACHE_MIN_FREE_MIB` | `0` | 磁盘可用空间目标，单位 MiB，0 表示关闭 |

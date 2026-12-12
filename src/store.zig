@@ -20,7 +20,11 @@ pub fn project(app: c.App, args: []const Str) !Str {
             return cwd.realPathFileAlloc(app.io, path.dirname(args[i + 1]) orelse ".", app.alloc);
         }
     }
-    const start = try std.process.currentPathAlloc(app.io, app.alloc);
+    return findProject(app, try std.process.currentPathAlloc(app.io, app.alloc));
+}
+
+pub fn findProject(app: c.App, start: Str) !Str {
+    const cwd = Dir.cwd();
     var current: Str = start;
     while (true) {
         const file = try app.join(&.{ current, "build.zig" });

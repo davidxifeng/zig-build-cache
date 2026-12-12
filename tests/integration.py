@@ -178,6 +178,65 @@ exit "${STATUS:-0}"
         self.assertIn(str(self.store), self.cli("build", "run", "--", "--global-cache-dir", str(nested)))
         self.assertFalse(nested.exists())
 
+    def test_preserve_native_build_and_diagnose_project_without_writes(self):
+        repo, native = self.existing()
+        child = repo / "src"
+        child.mkdir()
+        self.assertIn("can duplicate", self.cli("doctor", child))
+        self.env["ZCACHE_EXISTING"] = "preserve"
+        doctor = self.cli("doctor", child)
+        self.assertIn(f"Project: {repo}\n", doctor)
+        self.assertIn(f"Native cache: {native}", doctor)
+        self.assertIn("Build route: native", doctor)
+        self.assertIn("bypassed", self.cli("doctor", repo, ZIG_LOCAL_CACHE_DIR="custom"))
+        self.assertEqual(self.cli("build", cwd=child), "\n")
+        self.assertEqual(self.cli("test", "a.zig", cwd=child), "\n")
+        self.assertEqual(self.cli("run", "a.zig", cwd=child), "\n")
+        self.assertEqual(self.cli("zig", "build", "--build-file", repo / "build.zig"), "\n")
+        self.cli("build", cwd=repo, STATUS="41", status=41)
+        self.assertIn("adopt", self.cli("trace", cwd=repo, status=1))
+        self.assertIn("ZCACHE_EXISTING", self.cli("build", cwd=repo, ZCACHE_EXISTING="bad", status=1))
+        self.assertFalse(self.store.exists())
+        self.cli("adopt", repo, "--apply")
+        managed = next(self.store.glob("*/local"))
+        stamp = managed.parent.stat().st_mtime_ns
+        self.assertIn("Build route: managed", self.cli("doctor", repo))
+        self.assertEqual(managed.parent.stat().st_mtime_ns, stamp)
+        native.mkdir()
+        (native / "another").write_text("IDE")
+        self.assertIn("Both cache directories", self.cli("doctor", repo))
+        self.assertEqual(self.cli("build", cwd=repo).strip(), str(managed))
+        fd = os.open(managed.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            self.assertIn("Managed cache busy", self.cli("doctor", repo))
+        finally:
+            os.close(fd)
+        age(managed.parent, 8 * DAY)
+        self.cli("gc", "--apply")
+        self.assertEqual(self.cli("build", cwd=repo), "\n")
+        self.assertFalse(managed.exists())
+        self.assertEqual((native / "another").read_text(), "IDE")
+
+    def test_preserve_ignores_empty_native_tree_and_respects_overrides(self):
+        self.env["ZCACHE_EXISTING"] = "preserve"
+        (self.base / "build.zig").touch()
+        cache = self.base / ".zig-cache"
+        (cache / "tmp").mkdir(parents=True)
+        (cache / "empty").touch()
+        self.assertIn("Build route: managed", self.cli("doctor"))
+        self.assertIn(str(self.store), self.cli("build"))
+        repo, native = self.existing()
+        self.assertIn(str(self.store), self.cli("build", cwd=repo, ZCACHE_EXISTING="managed"))
+        self.assertTrue(native.exists())
+        self.assertEqual(self.cli("build", "--cache-dir", "elsewhere", cwd=repo), "\n")
+        other = self.base / "linked"
+        other.mkdir()
+        (other / "build.zig").touch()
+        (other / ".zig-cache").symlink_to(native)
+        self.assertIn("symbolic link", self.cli("build", cwd=other, status=1))
+        self.assertTrue((other / ".zig-cache").is_symlink())
+
     def test_project_identity_and_parallel_registration(self):
         (self.base / "build.zig").touch()
         child = self.base / "sub"
@@ -488,6 +547,10 @@ exit "${STATUS:-0}"
         zig("init")
         zig("build")
         cache = repo / ".zig-cache"
+        self.env["ZCACHE_EXISTING"] = "preserve"
+        native_build = self.cli("zig", "build", "--summary", "all", cwd=repo, real=True)
+        self.assertRegex(native_build, r"compile exe warm .*cached")
+        self.assertFalse(self.store.exists())
         inode = cache.stat().st_ino
         before = {p.relative_to(cache): p.stat().st_mtime_ns for p in cache.rglob("*")}
         self.assertIn("Would move", self.cli("adopt", cwd=repo, real=True))

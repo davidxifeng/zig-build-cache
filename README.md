@@ -51,6 +51,23 @@ Use `command zig build` to bypass the function once or `unset -f zig` to remove 
 
 **Existing caches stay in place by default.** Without adoption, your first managed build starts with a fresh local cache and can temporarily use more space. Inspection and managed GC leave the project's existing `.zig-cache`, Zig's global cache, package sources and installed outputs untouched. Tests using `std.testing.tmpDir` can still create an empty `.zig-cache/tmp`.
 
+### Avoid duplicating existing caches on the first build
+
+```sh
+export ZCACHE_EXISTING=preserve
+zig-cache doctor ~/work/apps/example
+zig-cache doctor                      # current project
+zig-cache build
+```
+
+`doctor [dir]` reports the native and managed paths, logical sizes and default build route for the project, Zig version and worktree setting. It leaves registration and last-use times untouched. Subdirectories use the nearest `build.zig`. When both caches exist, the report flags the overlap. Their contents can differ. The tool leaves the native directory alone.
+
+The default `managed` policy keeps the original behavior. Optional `preserve` lets projects switch one at a time. It also applies to `zig build`, `zig test` and other supported commands through the shell function.
+
+- When a project has a populated native `.zig-cache` and no corresponding managed directory, run the compiler with its own cache rules. This skips registration and automatic collection. In this case `trace` requests adoption first.
+- New projects and caches containing only empty directories or zero-byte files use managed builds. An existing managed directory takes priority after adoption, even if an editor creates another `.zig-cache`. Whole-cache eviction and restoration allow the next invocation to choose again.
+- To migrate, stop builds and preview `zig-cache adopt`. To override the policy once, run `ZCACHE_EXISTING=managed zig-cache build`. Explicit `--cache-dir` and `ZIG_LOCAL_CACHE_DIR` still take priority.
+
 ## Adopt an existing project cache
 
 Run this **before the first managed build** in a project with a trusted, disposable `.zig-cache`. Stop Zig builds, watchers and editor tasks that write to it. Native tools can start new work outside the wrapper's locks.
@@ -237,6 +254,7 @@ If a task produced A, then B, then C, `gc --explain` shows C as referenced and B
 | Environment variable | Default | Purpose |
 | --- | --- | --- |
 | `ZCACHE_HOME` | `~/.cache/zig-managed` | Absolute private directory. Managed files live in `v1/<key>/local`. |
+| `ZCACHE_EXISTING` | `managed` | Use `preserve` to keep populated native caches in use until a managed directory exists. |
 | `ZCACHE_AUTO_GC` | `auto` | `auto` checks periodically, `always` attempts a sweep after each successful build, `off` allows manual GC only. |
 | `ZCACHE_MAX_MIB` | `2048` | Positive integer budget across managed local caches. |
 | `ZCACHE_MIN_FREE_MIB` | `0` | Free-space target in MiB. Zero disables disk pressure. |

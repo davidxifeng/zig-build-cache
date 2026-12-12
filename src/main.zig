@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("common.zig");
 const objects = @import("objects.zig");
 const store = @import("store.zig");
+const project = @import("project.zig");
 const cache_paths = @import("cache_paths.zig");
 const manifest = @import("manifest.zig");
 const history = @import("history.zig");
@@ -15,9 +16,9 @@ const disk = @import("disk.zig");
 const gc = @import("gc.zig");
 const schedule = @import("schedule.zig");
 const Str = c.Str;
-const version = "0.11.1";
+const version = "0.12.0";
 const help =
-    \\zig-cache 0.11.1  |  Manage local Zig build caches
+    \\zig-cache 0.12.0  |  Manage local Zig build caches
     \\
     \\  zig-cache build [args...]        Build with a managed cache
     \\  zig-cache trace [step] [-D...]   Build and record generated outputs
@@ -32,12 +33,12 @@ const help =
     \\  zig-cache global objects [--explain]  Match global objects to manifests
     \\  zig-cache global gc [--objects] [--days N] [--reclaim-mib N] [--explain] [--apply]  Prune global ZIR or paired outputs
     \\  zig-cache gc [--explain] [--apply]  Preview or apply eviction
-    \\  zig-cache doctor                 Show compiler and cache configuration
+    \\  zig-cache doctor [dir]           Show configuration, project caches and build route
     \\  zig-cache --version              Print wrapper version
     \\
     \\Also wraps test, run, build-exe, build-lib, build-obj and test-obj.
     \\ZCACHE_MAX_MIB=2048  ZCACHE_MIN_FREE_MIB=0  ZCACHE_WORKTREES=0
-    \\ZCACHE_HOME=~/.cache/zig-managed  ZCACHE_AUTO_GC=auto|always|off
+    \\ZCACHE_HOME=~/.cache/zig-managed  ZCACHE_AUTO_GC=auto|always|off  ZCACHE_EXISTING=managed|preserve
     \\
 ;
 
@@ -70,6 +71,10 @@ fn invoke(app: c.App, args: []const Str, tracing: bool) !u8 {
     if (tracing and !manifest.supported(compiler)) return error.UnsupportedTrace;
     const base = try store.project(app, args);
     const desc = try store.describe(app, compiler, base);
+    if (try project.preserve(app, base, desc)) {
+        if (tracing) return error.NativeTrace;
+        return std.process.replace(app.io, .{ .argv = argv });
+    }
     const key = store.keyFor(desc);
     const term = block: {
         const lease = try store.acquire(app, desc);
@@ -163,7 +168,7 @@ fn command(app: c.App, args: []const Str) !u8 {
         if (args.len > 2 or (args.len == 2 and !c.eq(args[1], "--global"))) return error.InvalidArguments;
         try gc.run(app, .stats, "", false);
         if (args.len == 2) try global.report(app);
-    } else if (c.eq(args[0], "doctor") and args.len == 1) {
+    } else if (c.eq(args[0], "doctor") and args.len <= 2) {
         try cache_paths.check(app, null, &.{});
         const ver = try app.version();
         try app.print("zig-cache {s}\nZig {s} ({s})\nManaged root: {s}\nBudget: {d} MiB\nGenerations: {d}\nWorktree sharing: {s}\nObject analysis: {s}\n", .{
@@ -179,7 +184,7 @@ fn command(app: c.App, args: []const Str) !u8 {
         try app.print("Automatic GC: {s}\n", .{(try schedule.Policy.read(app)).description()});
         try disk.Space.measure(app, try disk.reserve(app)).report(app);
         try app.print("Global cache (manual global gc only): {s}\n", .{try std.zig.resolveGlobalCacheDir(app.alloc, app.env)});
-        if (app.env.get("ZIG_LOCAL_CACHE_DIR") != null) try app.print("ZIG_LOCAL_CACHE_DIR is set. Managed builds are bypassed.\n", .{});
+        try project.report(app, ver, if (args.len == 2) args[1] else ".");
     } else if (c.eq(args[0], "--version") and args.len == 1) {
         try app.print("zig-cache {s}\n", .{version});
     } else if (c.eq(args[0], "doctor")) {
@@ -205,6 +210,9 @@ pub fn main(init: std.process.Init) u8 {
     var writer = std.Io.File.stdout().writerStreaming(init.io, &buf);
     const code = run(init, &writer.interface) catch |err| {
         const message = switch (err) {
+            error.InvalidExistingPolicy => "ZCACHE_EXISTING must be managed or preserve",
+            error.UnsafeProjectCache => "expected a plain cache directory without a symbolic link",
+            error.NativeTrace => "preserving a native cache, adopt it before tracing or set ZCACHE_EXISTING=managed",
             error.InvalidShell => "use init bash or init zsh",
             error.AmbiguousCachePath => "use a cache path without '..' after a missing directory",
             error.InvalidAutoGc => "ZCACHE_AUTO_GC must be auto, always or off",
@@ -247,6 +255,7 @@ test "explicit cache settings win but program arguments are opaque" {
 
 test {
     _ = @import("global_payload.zig");
+    _ = project;
     _ = cache_paths;
     _ = global_objects;
     _ = global;
