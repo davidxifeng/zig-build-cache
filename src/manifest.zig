@@ -37,7 +37,7 @@ pub const Snapshot = struct {
 
     // Files in the manifest have their own content digests. These are NOT
     // output keys. Only record references in paths with an o/<hash> segment.
-    fn dependencies(self: *Snapshot, a: std.mem.Allocator, path: c.Str) !void {
+    pub fn dependencies(self: *Snapshot, a: std.mem.Allocator, path: c.Str) !void {
         var parts = std.mem.tokenizeScalar(u8, path, '/');
         var under_o = false;
         var under_tmp = false;
@@ -49,7 +49,9 @@ pub const Snapshot = struct {
         }
     }
 
-    fn parse(self: *Snapshot, a: std.mem.Allocator, key: Hash, bytes: c.Str) !void {
+    // Populate only path dependencies so callers can distinguish direct
+    // ownership from a reference by another task.
+    pub fn decode(self: *Snapshot, a: std.mem.Allocator, key: Hash, bytes: c.Str) !Hash {
         if (bytes.len == 0 or bytes[bytes.len - 1] != 0) return error.IncompleteManifest;
         var input: Cache.BinDigest = undefined;
         _ = try std.fmt.hexToBytes(&input, &key);
@@ -68,7 +70,11 @@ pub const Snapshot = struct {
         }
         var result: Cache.BinDigest = undefined;
         hash.final(&result);
-        const output = Cache.binToHex(result);
+        return Cache.binToHex(result);
+    }
+
+    fn parse(self: *Snapshot, a: std.mem.Allocator, key: Hash, bytes: c.Str) !void {
+        const output = try self.decode(a, key, bytes);
         try self.outputs.put(a, key, output);
         try self.live.put(a, output, {});
         // Some steps use the input key directly.

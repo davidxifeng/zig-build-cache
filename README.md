@@ -102,6 +102,24 @@ zig-cache global
 - `stats` ranks registered caches and shows totals for projects used within 24 hours and those idle longer. Shares exclude busy caches. Worktrees sharing a cache count once. Different Zig versions have separate caches.
 - `global` inventories Zig's shared cache by directory, file count, logical bytes and bytes last modified at least 30 days ago. It follows Zig's environment lookup (`ZIG_GLOBAL_CACHE_DIR`, then `XDG_CACHE_HOME/zig`, then `~/.cache/zig` on macOS and Linux). It skips symlinks and leaves missing directories absent. Age cannot tell you which files Zig will need again. The global cache stays outside managed budgets and automatic GC. `stats --global` runs both reports separately.
 
+### Match shared outputs to manifests
+
+```sh
+zig-cache global objects
+zig-cache global objects --explain
+```
+
+Both commands are read-only. They recompute output keys from manifest names and file digests using the current binary format and the legacy text format with header `0`. Use `--explain` to list `o/<hash>` directories by decreasing logical size alongside matching manifest names. Only direct directories with 32 lowercase hexadecimal digits count.
+
+| Group | Meaning |
+| --- | --- |
+| `paired` | Exactly one complete manifest matches, with no observed path reference. |
+| `referenced` | A manifest input key or a path in a manifest refers to this directory. |
+| `shared` | Multiple manifests map to the same output key. |
+| `unmatched` | No manifest establishes ownership. |
+
+Empty manifests protect their input keys. An unreadable nonempty manifest stops analysis. Matches cannot prove inactivity or account for external consumers.
+
 ### Manually prune global compiler IR
 
 ```sh

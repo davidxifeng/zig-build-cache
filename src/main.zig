@@ -7,6 +7,7 @@ const history = @import("history.zig");
 const usage = @import("usage.zig");
 const trace = @import("trace.zig");
 const global = @import("global.zig");
+const global_objects = @import("global_objects.zig");
 const zir_gc = @import("zir_gc.zig");
 const migration = @import("migrate.zig");
 const disk = @import("disk.zig");
@@ -27,6 +28,7 @@ const help =
     \\  zig-cache restore [dir] [--apply]  Return an adopted cache to its original project
     \\  zig-cache stats [--global]       Rank managed projects by size and share
     \\  zig-cache global                 Analyze Zig's global cache, read only
+    \\  zig-cache global objects [--explain]  Match global objects to manifests
     \\  zig-cache global gc [--days N] [--explain] [--apply]  Prune old global ZIR
     \\  zig-cache gc [--explain] [--apply]  Preview or apply eviction
     \\  zig-cache doctor                 Show compiler and cache configuration
@@ -144,6 +146,10 @@ fn command(app: c.App, args: []const Str) !u8 {
         }
         try gc.run(app, if (apply) .apply else .preview, try app.version(), explain);
     } else if (c.eq(args[0], "global")) {
+        if (args.len >= 2 and c.eq(args[1], "objects")) {
+            try global_objects.run(app, args[2..]);
+            return 0;
+        }
         if (args.len >= 2 and c.eq(args[1], "gc")) {
             try zir_gc.run(app, args[2..]);
             return 0;
@@ -202,6 +208,8 @@ pub fn main(init: std.process.Init) u8 {
             error.UnsupportedTrace => "trace requires Zig " ++ @import("builtin").zig_version_string,
             error.InvalidReserve => "ZCACHE_MIN_FREE_MIB must be a nonnegative integer in MiB",
             error.InvalidGlobalArguments => "global is read only, use global gc to preview ZIR cleanup",
+            error.InvalidGlobalManifest => "unrecognized global manifest, object analysis stopped",
+            error.InvalidGlobalObjects => "use global objects [--explain]",
             error.InvalidGlobalGc => "use global gc [--days N] [--explain] [--apply] with positive days",
             error.UnsupportedGlobalGc => "global gc requires Zig " ++ @import("builtin").zig_version_string,
             error.InvalidGlobalLayout => "unrecognized global cache or manifest layout",
@@ -232,6 +240,8 @@ test "explicit cache settings win but program arguments are opaque" {
 }
 
 test {
+    _ = global_objects;
+    _ = global;
     _ = zir_gc;
     _ = schedule;
     _ = disk;

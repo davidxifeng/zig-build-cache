@@ -618,6 +618,32 @@ exit "${STATUS:-0}"
             return path
         return root, put, data
 
+    def test_global_object_inventory_mixed_formats_and_references(self):
+        root, put, _ = self.global_fixture()
+        key = "5537e3d6c8be8b8c70e584ae1144eed3"
+        owner = "56e09161519f86fc6d73c61ef29ce54d.txt"
+        put("h/" + owner, b"0\n0 1 2 82547a8dd7f3efb3f077622e34876868 1 input with spaces.c\n")
+        put("h/" + "0" * 32, b"\0")
+        put("h/" + "1" * 32, b"")
+        for k in [key, "1" * 32, "2" * 32]:
+            (root / "o" / k).mkdir()
+            put(f"o/{k}/test.o", b"fixture")
+        (root / "o" / ("f" * 32)).symlink_to(root / "p")
+        before = {f: f.lstat().st_mtime_ns for f in root.rglob("*")}
+        report = self.cli("global", "objects", "--explain")
+        self.assertIn("1 binary, 1 text, 1 unfinished", report)
+        self.assertIn(f"paired o/{key}  7 bytes  {owner}", report)
+        self.assertIn("referenced o/" + "1" * 32, report)
+        self.assertIn("unmatched o/" + "2" * 32, report)
+        self.assertNotIn("o/" + "f" * 32, report)
+        self.assertEqual(before, {f: f.lstat().st_mtime_ns for f in root.rglob("*")})
+        self.assertFalse(self.store.exists())
+        put("h/" + "3" * 32 + ".txt", f"0\n1 2 3 {'4'*32} 0 o/{key}/test.o\n".encode())
+        self.assertIn(f"referenced o/{key}", self.cli("global", "objects", "--explain"))
+        put("h/" + "5" * 32, b"broken")
+        self.assertIn("unrecognized global manifest", self.cli("global", "objects", status=1))
+        self.cli("global", "objects", "--apply", status=1)
+
     def test_global_gc_protects_references_links_and_opaque_files(self):
         root, put, data = self.global_fixture()
         candidate = put("z/" + "0" * 32)
@@ -734,6 +760,14 @@ exit "${STATUS:-0}"
             result = subprocess.run([self.base / "main"], capture_output=True, check=True)
             self.assertEqual(result.stderr, b"ok")
         build("first")
+        objects = self.cli("global", "objects", "--explain", real=True)
+        pairs = re.findall(r"^paired o/(\w{32}) +\d+ bytes +(\w{32})$", objects, re.M)
+        self.assertTrue(pairs, objects)
+        for key, name in pairs:
+            # cache-cat can compile its own runner. Keep it out of the fixture.
+            detail = subprocess.check_output(["zig", "cache-cat", root / "h" / name],
+                                             text=True, timeout=180)
+            self.assertIn(f'.discovered_hash = "{key}"', detail)
         self.assertIn("Preview: 0 ZIR", self.cli("global", "gc", real=True))
         for f in (root / "z").iterdir():
             age(f, 40 * DAY)
