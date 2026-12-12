@@ -10,14 +10,16 @@ const global = @import("global.zig");
 const migration = @import("migrate.zig");
 const disk = @import("disk.zig");
 const gc = @import("gc.zig");
+const schedule = @import("schedule.zig");
 const Str = c.Str;
-const version = "0.7.0";
+const version = "0.8.0";
 const help =
-    \\zig-cache 0.7.0  |  Manage local Zig build caches
+    \\zig-cache 0.8.0  |  Manage local Zig build caches
     \\
     \\  zig-cache build [args...]        Build with a managed cache
     \\  zig-cache trace [step] [-D...]   Build and record generated outputs
-    \\  zig-cache zig <command> ...      Forward any Zig invocation (for aliases)
+    \\  zig-cache init <bash|zsh>        Print a shell function for ordinary zig commands
+    \\  zig-cache zig <command> ...      Forward any Zig invocation
     \\  zig-cache inspect [paths...]     Find existing .zig-cache trees, read only
     \\  zig-cache adopt [dir] [--apply]  Move an existing project cache into management
     \\  zig-cache adopt --all [roots...] [--apply]  Discover and adopt project caches
@@ -30,7 +32,7 @@ const help =
     \\
     \\Also wraps test, run, build-exe, build-lib, build-obj and test-obj.
     \\ZCACHE_MAX_MIB=2048  ZCACHE_MIN_FREE_MIB=0  ZCACHE_WORKTREES=0
-    \\ZCACHE_HOME=~/.cache/zig-managed
+    \\ZCACHE_HOME=~/.cache/zig-managed  ZCACHE_AUTO_GC=auto|always|off
     \\
 ;
 
@@ -54,6 +56,7 @@ fn invoke(app: c.App, args: []const Str, tracing: bool) !u8 {
     if (!tracing and (!manages(args) or app.env.get("ZIG_LOCAL_CACHE_DIR") != null)) {
         return std.process.replace(app.io, .{ .argv = argv });
     }
+    const policy = try schedule.Policy.read(app);
     _ = try app.limit();
     _ = try disk.reserve(app);
     _ = try app.generations();
@@ -91,15 +94,34 @@ fn invoke(app: c.App, args: []const Str, tracing: bool) !u8 {
         .signal => |sig| @intCast(128 + @backingInt(sig)),
         else => 1,
     };
-    if (code == 0) gc.run(app, .automatic, compiler, false) catch |err| {
+    if (code == 0 and policy != .off) gc.run(app, .{ .automatic = policy }, compiler, false) catch |err| {
         std.log.warn("automatic GC skipped ({s})", .{@errorName(err)});
     };
     return code;
 }
 
+fn shellInit(app: c.App, args: []const Str) !void {
+    if (args.len != 1 or (!c.eq(args[0], "bash") and !c.eq(args[0], "zsh")))
+        return error.InvalidShell;
+    // Both shells understand this syntax. Quote the absolute wrapper path
+    // so changing directories or putting another wrapper on PATH is safe.
+    const exe = try std.process.executablePathAlloc(app.io, app.alloc);
+    const quoted = try std.mem.replaceOwned(u8, app.alloc, exe, "'", "'\\''");
+    try app.print(
+        \\if alias zig >/dev/null 2>&1 || typeset -f zig >/dev/null 2>&1; then
+        \\  printf '%s\n' 'zig-cache: keeping existing zig alias or function' >&2
+        \\else
+        \\  function zig {{ command '{s}' zig "$@"; }}
+        \\fi
+        \\
+    , .{quoted});
+}
+
 fn command(app: c.App, args: []const Str) !u8 {
     if (args.len == 0 or c.eq(args[0], "--help") or c.eq(args[0], "-h")) {
         try app.out.writeAll(help);
+    } else if (c.eq(args[0], "init")) {
+        try shellInit(app, args[1..]);
     } else if (c.eq(args[0], "zig")) {
         return invoke(app, args[1..], false);
     } else if (c.eq(args[0], "trace")) {
@@ -138,6 +160,7 @@ fn command(app: c.App, args: []const Str) !u8 {
             if (c.eq(app.env.get("ZCACHE_WORKTREES") orelse "0", "1")) "on" else "off",
             if (manifest.supported(ver)) "enabled" else "unsupported",
         });
+        try app.print("Automatic GC: {s}\n", .{(try schedule.Policy.read(app)).description()});
         try disk.Space.measure(app, try disk.reserve(app)).report(app);
         try app.print("Global cache (read only): {s}\n", .{try std.zig.resolveGlobalCacheDir(app.alloc, app.env)});
         if (app.env.get("ZIG_LOCAL_CACHE_DIR") != null) try app.print("ZIG_LOCAL_CACHE_DIR is set. Managed builds are bypassed.\n", .{});
@@ -166,6 +189,8 @@ pub fn main(init: std.process.Init) u8 {
     var writer = std.Io.File.stdout().writerStreaming(init.io, &buf);
     const code = run(init, &writer.interface) catch |err| {
         const message = switch (err) {
+            error.InvalidShell => "use init bash or init zsh",
+            error.InvalidAutoGc => "ZCACHE_AUTO_GC must be auto, always or off",
             error.InvalidTraceArguments => "use trace [non-interactive step] [-D...], use build for run or other flags",
             error.UnmanagedTrace => "trace requires a managed cache, unset ZIG_LOCAL_CACHE_DIR",
             error.UnsupportedTrace => "trace requires Zig " ++ @import("builtin").zig_version_string,
@@ -195,6 +220,7 @@ test "explicit cache settings win but program arguments are opaque" {
 }
 
 test {
+    _ = schedule;
     _ = disk;
     _ = @import("scratch.zig");
     _ = usage;

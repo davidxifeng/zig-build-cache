@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import os
 import re
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -80,6 +81,63 @@ esac
         self.cli("build", STATUS="23", status=23)
         self.assertFalse((self.store / ".last-gc").exists())
 
+    def test_shell_init_quoting_forwarding_and_conflicts(self):
+        for args in [(), ("fish",), ("bash", "zsh")]:
+            self.assertIn("init bash or init zsh", self.cli("init", *args, status=1))
+        wrapper = self.base / "here's $(touch INJECTED) zig-cache"
+        shutil.copy2(BIN, wrapper)
+        self.stub.write_text("""#!/bin/sh
+if [ "$1" = version ]; then echo 0.17.1; exit 0; fi
+printf '<%s>\\n' "$ZIG_LOCAL_CACHE_DIR" "$@"
+exit "${STATUS:-0}"
+""")
+        for shell in ("bash", "zsh"):
+            if not shutil.which(shell):
+                continue
+            with self.subTest(shell=shell):
+                def run(script, status=0, **extra):
+                    result = subprocess.run(
+                        [shell, "-fc", script], cwd=self.base, text=True, capture_output=True,
+                        env={**self.env, "ZCACHE_ZIG": str(self.stub), "WRAPPER": str(wrapper),
+                             "KIND": shell, **extra}, timeout=20)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    return result.stdout
+
+                hook = 'eval "$("$WRAPPER" init "$KIND")"; '
+                self.assertEqual(run('function zig { echo existing; }; ' + hook + 'zig'), "existing\n")
+                self.assertIn("existing", run('alias zig="echo existing"; ' + hook + 'alias zig'))
+                output = run(hook + 'zig build run -- "a b" "" "*" --cache-dir')
+                self.assertIn(f"<{self.store}/", output)
+                self.assertIn("<build>\n<run>\n<-->\n<a b>\n<>\n<*>\n<--cache-dir>\n", output)
+                self.assertEqual(run(hook + 'zig fmt x'), "<>\n<fmt>\n<x>\n")
+                self.assertEqual(run(hook + 'zig build --cache-dir custom'),
+                                 "<>\n<build>\n<--cache-dir>\n<custom>\n")
+                self.assertEqual(run(hook + 'zig build', ZIG_LOCAL_CACHE_DIR="override"),
+                                 "<override>\n<build>\n")
+                run(hook + 'zig build', STATUS="37", status=37)
+                self.assertEqual(run(hook + 'unset -f zig; command -v zig').strip(), shutil.which("zig"))
+                self.assertFalse((self.base / "INJECTED").exists())
+
+    def test_real_shell_build_reuses_cache_and_respects_budget(self):
+        cold = self.register("cold")
+        (cold / "data").write_bytes(b"x" * (2 * 1024**2))
+        age(cold.parent, 7200)
+        age(self.store / ".last-gc", 600)
+        repo = self.base / "shellbuild"
+        repo.mkdir()
+        for cmd in ("init", "build", "build --summary all"):
+            result = subprocess.run(
+                ["bash", "-fc", 'eval "$("$WRAPPER" init bash)"; zig ' + cmd],
+                cwd=repo, text=True, capture_output=True, timeout=180,
+                env={**self.env, "WRAPPER": str(BIN), "ZCACHE_MAX_MIB": "1"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            if cmd == "init":
+                self.assertTrue(cold.exists())
+        self.assertRegex(result.stdout + result.stderr, r"compile exe shellbuild .*cached")
+        self.assertTrue((repo / "zig-out/bin/shellbuild").is_file())
+        self.assertFalse((repo / ".zig-cache").exists())
+        self.assertFalse(cold.exists())
+
     def test_project_identity_and_parallel_registration(self):
         (self.base / "build.zig").touch()
         child = self.base / "sub"
@@ -110,7 +168,7 @@ esac
         self.assertFalse(local.exists())
         self.assertEqual(self.register("example"), local)
 
-    def test_budget_and_hourly_collection(self):
+    def test_automatic_budget_pressure_respects_lru_and_cooldown(self):
         oldest, newer, recent = [self.register(n) for n in ("old", "new", "recent")]
         for cache in (oldest, newer, recent):
             (cache / "data").write_bytes(b"x" * 450000)
@@ -118,11 +176,80 @@ esac
         age(newer.parent, 4000)
         self.env["ZCACHE_MAX_MIB"] = "1"
         self.register("recent")
-        self.assertTrue(oldest.exists(), "hourly sweep should be throttled")
-        age(self.store / ".last-gc", 3700)
+        self.assertTrue(oldest.exists(), "pressure check should be throttled")
+        self.assertIn("Over budget by", self.cli("stats"))
+        age(self.store / ".last-gc", 600)
+        self.cli("build", cwd=self.base / "recent", STATUS="23", status=23)
+        self.assertTrue(oldest.exists())
         self.register("recent")
         self.assertFalse(oldest.exists())
         self.assertTrue(newer.exists() and recent.exists())
+        self.assertNotIn("Over budget by", self.cli("stats"))
+
+    def test_budget_check_cannot_delay_hourly_expiry(self):
+        old = self.register("old")
+        (old / "data").write_text("old")
+        age(old.parent, 8 * DAY)
+        sweep = self.store / ".last-gc"
+        probe = self.store / ".last-budget-check"
+        age(sweep, 3400)
+        self.assertIn("Budget check due", self.cli("stats"))
+        self.assertFalse(probe.exists())
+        before = sweep.stat().st_mtime_ns
+        self.register("recent")
+        self.assertTrue(probe.is_file())
+        self.assertEqual(sweep.stat().st_mtime_ns, before)
+        self.assertTrue(old.exists())
+        self.assertIn("Next check", self.cli("stats"))
+        stamp = probe.stat().st_mtime_ns
+        self.register("recent")
+        self.assertEqual(probe.stat().st_mtime_ns, stamp)
+        age(sweep, 3700)
+        self.assertIn("Sweep due", self.cli("stats"))
+        self.register("recent")
+        self.assertFalse(old.exists())
+        self.assertLess(time.time() - sweep.stat().st_mtime, 60)
+
+    def test_automatic_modes_locks_and_manual_gc(self):
+        self.assertIn("ZCACHE_AUTO_GC", self.cli("build", ZCACHE_AUTO_GC="bad", status=1))
+        self.assertEqual(self.cli("zig", "version", ZCACHE_AUTO_GC="bad"), "0.17.1\n")
+        self.assertFalse(self.store.exists())
+        self.env["ZCACHE_AUTO_GC"] = "off"
+        self.assertIn("Automatic GC: off", self.cli("doctor"))
+        old = self.register("old")
+        age(old.parent, 8 * DAY)
+        self.register("recent")
+        self.assertTrue(old.exists())
+        self.assertFalse((self.store / ".last-gc").exists())
+        self.cli("gc", "--apply")
+        self.assertFalse(old.exists())
+        self.env["ZCACHE_AUTO_GC"] = "always"
+        self.assertIn("Automatic GC: always", self.cli("doctor"))
+        self.register("old")
+        age(old.parent, 8 * DAY)
+        fd = os.open(old.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            self.register("recent")
+            self.assertTrue(old.exists())
+        finally:
+            os.close(fd)
+        self.cli("build", cwd=self.base / "recent", STATUS="23", status=23)
+        self.assertTrue(old.exists())
+        self.register("recent")
+        self.assertFalse(old.exists())
+
+    def test_invalid_probe_stamp_is_safe_and_nonfatal(self):
+        old = self.register("old")
+        age(old.parent, 8 * DAY)
+        age(self.store / ".last-gc", 600)
+        outside = self.base / "outside"
+        outside.write_text("preserve")
+        link = self.store / ".last-budget-check"
+        link.symlink_to(outside)
+        self.assertIn("InvalidTimestampFile", self.cli("build"))
+        self.assertTrue(link.is_symlink() and old.exists())
+        self.assertEqual(outside.read_text(), "preserve")
 
     def test_unowned_and_linked_data_survive_eviction(self):
         external = self.base / "external"

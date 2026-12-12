@@ -4,6 +4,7 @@
 const std = @import("std");
 const c = @import("common.zig");
 const disk = @import("disk.zig");
+const schedule = @import("schedule.zig");
 const store = @import("store.zig");
 const manifest = @import("manifest.zig");
 const usage = @import("usage.zig");
@@ -12,7 +13,7 @@ const objects = @import("objects.zig");
 const Str = c.Str;
 const Dir = c.Dir;
 
-pub const Mode = enum { stats, preview, apply, automatic };
+pub const Mode = union(enum) { stats, preview, apply, automatic: schedule.Policy };
 const Entry = struct {
     key: store.Key,
     info: store.Info,
@@ -217,8 +218,7 @@ const Sweep = struct {
         }
     }
 
-    fn sweep(self: *Sweep, compiler: Str) !void {
-        const entries = try self.inventory();
+    fn sweep(self: *Sweep, compiler: Str, entries: []Entry) !void {
         if (self.mode == .stats) {
             var recent: u64 = 0;
             var versions: std.StringHashMapUnmanaged(void) = .empty;
@@ -263,6 +263,8 @@ const Sweep = struct {
             self.limit / c.mib,
             self.busy,
         });
+        if (self.total > self.limit)
+            try self.app.print("Over budget by {d:.1} MiB.\n", .{c.sizeMiB(self.total - self.limit)});
     }
 };
 
@@ -270,11 +272,11 @@ pub fn run(app: c.App, mode: Mode, compiler: Str, explain: bool) !void {
     _ = try app.generations();
     const limit = try app.limit();
     const minimum = try disk.reserve(app);
-    const space = if (mode != .stats and !explain and minimum == 0)
-        disk.Space{ .minimum = 0, .free = null }
-    else
-        disk.Space.measure(app, minimum);
-    if (mode == .stats or explain or (mode != .automatic and minimum > 0)) try space.report(app);
+    var space = disk.Space{ .minimum = minimum, .free = null };
+    if (mode != .automatic and (mode == .stats or explain or minimum > 0)) {
+        space = disk.Space.measure(app, minimum);
+        try space.report(app);
+    }
     const root = Dir.cwd().openDir(app.io, app.root, c.open_options) catch |err| switch (err) {
         error.FileNotFound => return app.print("No managed caches in {s}.\n", .{app.root}),
         else => return err,
@@ -285,28 +287,25 @@ pub fn run(app: c.App, mode: Mode, compiler: Str, explain: bool) !void {
         return;
     }
     const now = app.now();
-    const stamp = ".last-gc";
+    var action: schedule.Action = .sweep;
     if (mode == .automatic) {
-        if (root.statFile(app.io, stamp, .{ .follow_symlinks = false })) |st| {
-            if (st.kind != .file or st.nlink != 1) return error.InvalidTimestampFile;
-            const age = now - st.mtime.toSeconds();
-            const cooldown: i64 = if (space.shortfall() > 0) 300 else c.hour;
-            if (age >= 0 and age < cooldown) return;
-        } else |err| if (err != error.FileNotFound) return err;
+        action = try schedule.decide(app, root, mode.automatic, now);
+        if (action == .off or action == .wait) return;
+        if (minimum > 0) space = disk.Space.measure(app, minimum);
     }
     var collector = Sweep{ .app = app, .mode = mode, .explain = explain, .root = root, .now = now, .limit = limit, .shortfall = space.shortfall() };
-    try collector.sweep(compiler);
+    const entries = try collector.inventory();
+    // Reuse the locked inventory when a pressure check needs a full sweep.
+    if (action == .probe and !collector.needsSpace()) return schedule.record(app, root, .probe);
+    try collector.sweep(compiler, entries);
+    if (mode == .stats) try schedule.report(app, root, now);
     if (mode == .preview and space.shortfall() > collector.removed)
         try app.print("Estimated remaining shortfall: {d:.1} MiB. Protected caches retained.\n", .{c.sizeMiB(space.shortfall() - collector.removed)});
     if (mode == .apply and space.shortfall() > 0) {
         try app.print("After GC. ", .{});
         try disk.Space.measure(app, minimum).report(app);
     }
-    if (mode == .automatic) {
-        root.deleteFile(app.io, stamp) catch |err| if (err != error.FileNotFound) return err;
-        const file = try root.createFile(app.io, stamp, .{ .exclusive = true });
-        file.close(app.io);
-    }
+    if (mode == .automatic) try schedule.record(app, root, .sweep);
 }
 
 test "LRU sorts oldest projects first with a stable tie breaker" {
