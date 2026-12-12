@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("common.zig");
 const Cache = std.Build.Cache;
+const scratch = @import("scratch.zig");
 const File = Cache.Manifest.File;
 pub const Hash = Cache.HexDigest;
 
@@ -29,6 +30,7 @@ const Mode = union(enum) {
 };
 
 pub const Snapshot = struct {
+    live_tmp: std.AutoHashMapUnmanaged(scratch.Key, void) = .empty,
     unfinished: std.AutoHashMapUnmanaged(Hash, void) = .empty,
     outputs: std.AutoHashMapUnmanaged(Hash, Hash) = .empty,
     live: std.AutoHashMapUnmanaged(Hash, void) = .empty,
@@ -38,9 +40,12 @@ pub const Snapshot = struct {
     fn dependencies(self: *Snapshot, a: std.mem.Allocator, path: c.Str) !void {
         var parts = std.mem.tokenizeScalar(u8, path, '/');
         var under_o = false;
+        var under_tmp = false;
         while (parts.next()) |part| {
             if (under_o and c.isHash(part)) try self.live.put(a, part[0..32].*, {});
+            if (under_tmp and scratch.isKey(part)) try self.live_tmp.put(a, part[0..16].*, {});
             under_o = c.eq(part, "o");
+            under_tmp = c.eq(part, "tmp");
         }
     }
 
@@ -147,10 +152,15 @@ test "empty, truncated and unterminated manifests are not a snapshot" {
     try std.testing.expectError(error.IncompleteManifest, snapshot.parse(a, key, "x"));
 }
 
-test "only object paths qualify as dependencies" {
+test "only recognized object and scratch paths qualify as dependencies" {
     var snapshot: Snapshot = .{};
     const a = std.testing.allocator;
     defer snapshot.live.deinit(a);
+    defer snapshot.live_tmp.deinit(a);
+    try snapshot.dependencies(a, "/cache/tmp/0123456789abcdef/root_zcu.o");
+    try snapshot.dependencies(a, "other/5555555555555555");
+    try std.testing.expectEqual(1, snapshot.live_tmp.count());
+    try std.testing.expect(snapshot.live_tmp.contains("0123456789abcdef".*));
     try snapshot.dependencies(a, "/cache/o/0123456789abcdef0123456789abcdef/dep.zig");
     try snapshot.dependencies(a, "other/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/main.zig");
     try std.testing.expectEqual(1, snapshot.live.count());

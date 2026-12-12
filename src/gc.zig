@@ -7,6 +7,7 @@ const disk = @import("disk.zig");
 const store = @import("store.zig");
 const manifest = @import("manifest.zig");
 const usage = @import("usage.zig");
+const temp = @import("scratch.zig");
 const objects = @import("objects.zig");
 const Str = c.Str;
 const Dir = c.Dir;
@@ -99,11 +100,48 @@ const Sweep = struct {
     fn remove(self: *Sweep, dir: Dir, name: Str, bytes: u64, label: Str) !void {
         const dry = self.mode == .preview;
         if (!dry) try dir.deleteTree(self.app.io, name);
+        try self.account(name, bytes, label);
+    }
+
+    fn account(self: *Sweep, name: Str, bytes: u64, label: Str) !void {
+        const dry = self.mode == .preview;
         self.total -|= bytes;
         self.removed += bytes;
         if (self.mode != .automatic) try self.app.print("{s} {d:.1} MiB  {s}  {s}\n", .{
             if (dry) "Would remove" else "Removed", c.sizeMiB(bytes), label, name,
         });
+    }
+
+    fn trimScratch(self: *Sweep, app: c.App, local: Dir, entry: *Entry, plan: *const objects.Plan) !void {
+        const tmp = try temp.openTmp(app, local) orelse return;
+        defer tmp.close(app.io);
+        // Enumerate before unlinking. Deleting while iterating can skip entries.
+        var keys: std.ArrayList(temp.Key) = .empty;
+        var iter = tmp.iterate();
+        while (try iter.next(app.io)) |child| {
+            if (child.kind != .directory or !temp.isKey(child.name)) continue;
+            try keys.append(app.alloc, child.name[0..16].*);
+        }
+        for (keys.items) |key| {
+            if (plan.live_tmp.contains(key)) {
+                if (self.explain) try app.print("  Keep tmp/{s}  referenced by a manifest\n", .{&key});
+                continue;
+            }
+            const item = temp.Item.open(app, tmp, key) catch |err| {
+                if (self.explain) try app.print("  Keep tmp/{s}  unchecked ({s})\n", .{ &key, @errorName(err) });
+                continue;
+            };
+            defer item.close(app);
+            if (item.age(self.now) < c.day) {
+                if (self.explain) try app.print("  Keep tmp/{s}  modified within 24h\n", .{&key});
+                continue;
+            }
+            const name = try app.join(&.{ "tmp", &key, item.name });
+            if (self.explain) try app.print("  Temporary Zig object unchanged for 24h\n", .{});
+            if (self.mode != .preview) try item.remove(app, tmp) else try item.check(app, tmp);
+            try self.account(name, item.stat.size, entry.info.label);
+            entry.bytes -|= item.stat.size;
+        }
     }
 
     fn trim(self: *Sweep, entry: *Entry) !void {
@@ -131,6 +169,10 @@ const Sweep = struct {
         var plan = objects.candidates(scratch, local, o, &traces, &locks, self.explain) catch |err| {
             if (self.mode != .automatic) try app.print("Skipped object analysis for {s} ({s})\n", .{ entry.info.label, @errorName(err) });
             return;
+        };
+        self.trimScratch(scratch, local, entry, &plan) catch |err| {
+            if (err == error.OutOfMemory or err == error.WriteFailed or err == error.Canceled) return err;
+            if (self.explain) try app.print("  Skipped scratch cleanup ({s})\n", .{@errorName(err)});
         };
         if (self.explain and traces.peak > 0) try app.print("  Tracked on disk: {d:.2} MiB\n", .{c.sizeMiB(plan.tracked)});
         for (plan.items) |obj| {

@@ -4,6 +4,8 @@ const std = @import("std");
 const c = @import("common.zig");
 const store = @import("store.zig");
 const manifest = @import("manifest.zig");
+const scratch = @import("scratch.zig");
+const discovery = @import("discovery.zig");
 const index = @import("index.zig");
 const Dir = c.Dir;
 const Str = c.Str;
@@ -78,10 +80,10 @@ const Inventory = struct { bytes: u64, empty: usize };
 
 // Only a recognizable Zig cache may become subject to whole-project GC.
 // Require a real output matched by a binary manifest, reject foreign files,
-// links and build scratch data, and keep locks through the final rename.
+// links and unrecognized scratch data, and keep locks through the final rename.
 fn validate(app: c.App, cache: Dir, locks: *manifest.Locks) !Inventory {
     var bytes: u64 = 0;
-    var walker = try cache.walk(app.alloc);
+    var walker = try cache.walkSelectively(app.alloc);
     defer walker.deinit();
     while (try walker.next(app.io)) |entry| {
         const kind = entry.kind;
@@ -91,6 +93,7 @@ fn validate(app: c.App, cache: Dir, locks: *manifest.Locks) !Inventory {
             if (st.kind != .file or st.nlink != 1) return error.UnsafeCacheLayout;
             bytes += st.size;
         }
+        if (kind == .directory and !c.eq(entry.path, "tmp")) try walker.enter(app.io, entry);
         var parts = std.mem.splitScalar(u8, entry.path, '/');
         const group = parts.next().?;
         const hash = parts.next() orelse {
@@ -98,12 +101,12 @@ fn validate(app: c.App, cache: Dir, locks: *manifest.Locks) !Inventory {
                 c.eq(group, "z") or c.eq(group, "tmp"))) return error.UnsafeCacheLayout;
             continue;
         };
-        if (c.eq(group, "tmp")) return error.NonemptyScratch;
         if (c.eq(group, "o")) {
             if (!c.isHash(hash) or (parts.next() == null and kind != .directory)) return error.UnsafeCacheLayout;
         } else if (kind != .file or parts.next() != null or
             (!c.isHash(hash) and !(c.eq(group, "h") and c.eq(hash, "timestamp")))) return error.UnsafeCacheLayout;
     }
+    if (bytes == 0) return error.EmptyCache;
     const snapshot = try manifest.Snapshot.forMove(app, cache, locks);
     const objects = try cache.openDir(app.io, "o", c.open_options);
     defer objects.close(app.io);
@@ -134,19 +137,27 @@ fn cleanup(app: c.App, dir: Dir, name: Str) void {
         std.log.warn("could not remove {s} ({s})", .{ name, @errorName(err) });
 }
 
-fn migrate(app: c.App, direction: Direction, apply: bool, path: Str) !void {
-    if (app.env.get("ZIG_LOCAL_CACHE_DIR") != null) return error.UnmanagedMigration;
-    const compiler = try app.version();
-    if (!manifest.supported(compiler)) return error.UnsupportedMigration;
+const Plan = struct {
+    source: discovery.Found,
+    key: store.Key,
+};
+
+fn migrate(app: c.App, compiler: Str, direction: Direction, apply: bool, path: Str, plan: ?Plan) !u64 {
     const project = try Dir.cwd().openDir(app.io, path, c.open_options);
     defer project.close(app.io);
     const base = try project.realPathFileAlloc(app.io, ".", app.alloc);
-    const build = project.statFile(app.io, "build.zig", .{ .follow_symlinks = false }) catch return error.ExpectedProject;
+    const build = project.statFile(app.io, "build.zig", .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return error.ExpectedProject,
+        else => return err,
+    };
     if (build.kind != .file) return error.ExpectedProject;
     const source = try app.join(&.{ base, native });
     try checkPaths(app, source);
     const desc = try store.describe(app, compiler, base);
     const key = store.keyFor(desc);
+    if (plan) |expected| {
+        if (!c.eq(expected.source.project, base) or !c.eq(&expected.key, &key)) return error.SourceChanged;
+    }
     const dest = try app.join(&.{ app.root, &key, managed });
     const adopting = direction == .adopt;
     if (!adopting) try requireAbsent(app, project, native);
@@ -163,14 +174,21 @@ fn migrate(app: c.App, direction: Direction, apply: bool, path: Str) !void {
     };
     defer cache.close(app.io);
     if (!try store.lockFile(cache).tryLock(app.io, .exclusive)) return error.CacheBusy;
+    if (plan) |expected| {
+        if (expected.source.inode != (try cache.stat(app.io)).inode) return error.SourceChanged;
+    }
     const origin = try std.fmt.allocPrint(app.alloc, "{s}\n{s}\n{d}", .{ &key, &store.keyFor(base), (try cache.stat(app.io)).inode });
     var locks: manifest.Locks = .{};
     defer locks.release(app);
     const before = if (adopting) try state(app, cache) else undefined;
+    var temp: scratch.Inventory = .{};
+    defer temp.release(app);
     var bytes: u64 = undefined;
     if (adopting) {
+        try temp.collect(app, cache);
         const info = try validate(app, cache, &locks);
-        bytes = info.bytes;
+        bytes = info.bytes + temp.bytes;
+        if (temp.items.items.len > 0) try app.print("Preserve {d} temporary object{s} ({d:.2} MiB) during adoption.\n", .{ temp.items.items.len, if (temp.items.items.len == 1) "" else "s", c.sizeMiB(temp.bytes) });
         if (info.empty > 0) try app.print("Found {d} empty manifest{s}. Affected outputs will be protected.\n", .{ info.empty, if (info.empty == 1) "" else "s" });
     } else {
         const saved = (try index.read(app, entry.?, store.origin)) orelse return error.NotAdopted;
@@ -182,9 +200,12 @@ fn migrate(app: c.App, direction: Direction, apply: bool, path: Str) !void {
         if (apply) "Moving" else "Would move", c.sizeMiB(bytes),
         if (adopting) source else dest,        if (adopting) dest else source,
     });
-    if (c.eq(app.env.get("ZCACHE_WORKTREES") orelse "0", "1"))
+    if (plan == null and c.eq(app.env.get("ZCACHE_WORKTREES") orelse "0", "1"))
         try app.print("Worktree sharing requested. In Git, this move affects the shared cache.\n", .{});
-    if (!apply) return app.print("Preview only. Stop builds before using --apply. Requires the same filesystem.\n", .{});
+    if (!apply) {
+        if (plan == null) try app.print(preview, .{});
+        return bytes;
+    }
     if (adopting) {
         if (entry == null) entry = try lockEntry(app, desc, true) orelse return error.UnownedCache;
         const dir = entry.?;
@@ -193,24 +214,124 @@ fn migrate(app: c.App, direction: Direction, apply: bool, path: Str) !void {
         try index.write(app, dir, store.origin, origin);
         errdefer cleanup(app, dir, store.origin);
         if (!std.meta.eql(before, try state(app, cache))) return error.SourceChanged;
+        try temp.check(app);
         try move(app, project, native, cache, dir, managed);
     } else {
         try move(app, entry.?, managed, cache, project, native);
         for (indexes) |name| cleanup(app, cache, name);
         cleanup(app, entry.?, store.origin);
     }
-    try app.print("{s}\n", .{if (adopting) "Adopted. Use zig-cache build for this project." else "Restored the current cache to .zig-cache."});
+    if (plan == null) try app.print("{s}\n", .{if (adopting) "Adopted. Use zig-cache build for this project." else "Restored the current cache to .zig-cache."});
+    return bytes;
 }
 
-pub fn run(app: c.App, direction: Direction, args: []const Str) !void {
+const preview = "Preview only. Stop builds before using --apply. Requires the same filesystem.\n";
+
+pub fn message(err: anyerror) Str {
+    return switch (err) {
+        error.InvalidMigrationArguments => "use adopt [dir] [--apply], adopt --all [roots...] [--apply] or restore [dir] [--apply]",
+        error.ExpectedProject => "provide a project directory containing build.zig",
+        error.NoProjectCache => "project has no .zig-cache to adopt",
+        error.UnmanagedMigration => "unset ZIG_LOCAL_CACHE_DIR before moving a cache",
+        error.UnsupportedMigration => "cache migration requires Zig " ++ @import("builtin").zig_version_string,
+        error.DestinationExists, error.PathAlreadyExists => "destination exists, cannot merge or overwrite caches",
+        error.UnsafeCacheLayout => "unexpected files, links or directory layout in .zig-cache",
+        error.OverlappingCaches => "project, managed and global cache directories must be separate",
+        error.NonemptyScratch => "unrecognized .zig-cache/tmp contents",
+        error.RecentScratch => "temporary objects changed within the last hour, stop builds and retry later",
+        error.EmptyCache => "no cached files",
+        error.SharedDestination => "shared worktree destination, adopt one checkout explicitly",
+        error.NoManifests => "no complete manifests",
+        error.IncompleteManifest => "incomplete manifests",
+        error.NotAdopted => "no adopted cache for this checkout, compiler and sharing mode",
+        error.CacheBusy, error.WouldBlock => "cache busy, stop builds before moving the cache",
+        error.SourceChanged => "cache changed during migration, stop builds and retry",
+        error.NoMatchingObjects => "no Zig objects matched the project manifests",
+        error.CrossDevice => "cache moves require the same filesystem",
+        else => @errorName(err),
+    };
+}
+
+// Discover before changing any paths. Never pick a winner for two sources
+// sharing one worktree key. Each move then revalidates the checkout under lock.
+fn batch(app: c.App, compiler: Str, apply: bool, roots: []const Str) !u8 {
+    const limit = try app.limit();
+    const found = try discovery.find(app, roots);
+    var plans: std.ArrayList(Plan) = .empty;
+    var counts: std.AutoHashMapUnmanaged(store.Key, usize) = .empty;
+    var blocked: usize = 0;
+    var skipped: usize = 0;
+    var moved: usize = 0;
+    var total: u64 = 0;
+    for (found) |candidate| {
+        const desc = store.describe(app, compiler, candidate.project) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try app.print("Blocked {s}  {s}\n", .{ candidate.project, message(err) });
+            blocked += 1;
+            continue;
+        };
+        const key = store.keyFor(desc);
+        const count = try counts.getOrPut(app.alloc, key);
+        if (!count.found_existing) count.value_ptr.* = 0;
+        count.value_ptr.* += 1;
+        try plans.append(app.alloc, .{ .source = candidate, .key = key });
+    }
+    for (plans.items) |plan| {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        var scoped = app;
+        scoped.alloc = arena.allocator();
+        const path = plan.source.project;
+        const result = if (counts.get(plan.key).? > 1)
+            error.SharedDestination
+        else
+            migrate(scoped, compiler, .adopt, apply, path, plan);
+        const bytes = result catch |err| {
+            const ignore = switch (err) {
+                error.ExpectedProject, error.EmptyCache => true,
+                error.OutOfMemory, error.WriteFailed, error.Canceled => return err,
+                else => false,
+            };
+            if (ignore) skipped += 1 else blocked += 1;
+            try app.print("{s} {s}  {s}\n", .{ if (ignore) "Skipped" else "Blocked", path, message(err) });
+            continue;
+        };
+        total += bytes;
+        moved += 1;
+    }
+    try app.print("Found {d}. {s}: {d} ({d:.1} MiB). Skipped: {d}. Blocked: {d}.\n", .{
+        found.len, if (apply) "Adopted" else "Ready", moved, c.sizeMiB(total), skipped, blocked,
+    });
+    if (total > limit) try app.print("This batch alone exceeds the {d} MiB managed budget by {d:.1} MiB. Adoption does not run GC.\n", .{
+        limit / c.mib, c.sizeMiB(total - limit),
+    });
+    if (!apply) try app.print(preview, .{});
+    return if (apply and blocked > 0) 2 else 0;
+}
+
+pub fn run(app: c.App, direction: Direction, args: []const Str) !u8 {
     var apply = false;
-    var path: ?Str = null;
+    var all = false;
+    var paths: std.ArrayList(Str) = .empty;
     for (args) |arg| {
         if (c.eq(arg, "--apply") and !apply) {
             apply = true;
-        } else if (path == null and arg.len > 0 and arg[0] != '-') {
-            path = arg;
+        } else if (c.eq(arg, "--all") and !all and direction == .adopt) {
+            all = true;
+        } else if (arg.len > 0 and arg[0] != '-') {
+            try paths.append(app.alloc, arg);
         } else return error.InvalidMigrationArguments;
     }
-    try migrate(app, direction, apply, path orelse ".");
+    if (!all and paths.items.len > 1) return error.InvalidMigrationArguments;
+    if (paths.items.len == 0) try paths.append(app.alloc, ".");
+    if (app.env.get("ZIG_LOCAL_CACHE_DIR") != null) return error.UnmanagedMigration;
+    const compiler = try app.version();
+    if (!manifest.supported(compiler)) return error.UnsupportedMigration;
+    if (all) {
+        if (c.eq(app.env.get("ZCACHE_WORKTREES") orelse "0", "1"))
+            try app.print("Worktree sharing enabled. Conflicting destinations will be blocked.\n", .{});
+        return batch(app, compiler, apply, paths.items);
+    }
+    _ = try migrate(app, compiler, direction, apply, paths.items[0], null);
+    return 0;
 }

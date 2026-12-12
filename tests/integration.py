@@ -176,6 +176,141 @@ esac
         (obj / "file").write_bytes(b"artifact")
         return repo, cache
 
+    def scratch_object(self, cache, key="0123456789abcdef", seconds=7200):
+        folder = cache / "tmp" / key
+        folder.mkdir(parents=True)
+        obj = folder / "root_zcu.o"
+        header = bytearray(64)
+        header[:4] = b"\xcf\xfa\xed\xfe"
+        header[12] = 1  # MH_OBJECT
+        obj.write_bytes(header)
+        age(obj, seconds)
+        age(folder, seconds)
+        return obj
+
+    def test_scratch_locked_recent_and_unknown_are_preserved(self):
+        repo, cache = self.existing()
+        obj = self.scratch_object(cache)
+        original = obj.read_bytes()
+        def reject(reason):
+            self.assertIn(reason, self.cli("adopt", "--apply", cwd=repo, status=1))
+            self.assertTrue(obj.exists())
+            self.assertFalse(self.store.exists())
+        with obj.open("rb") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            reject("busy")
+        age(obj, 10)
+        reject("within the last hour")
+        age(obj, 7200)
+        age(obj.parent, 10)
+        reject("within the last hour")
+        obj.write_bytes(b"ordinary data".ljust(80))
+        age(obj, 2 * DAY)
+        age(obj.parent, 2 * DAY)
+        reject("unrecognized")
+        obj.write_bytes(original)
+        extra = obj.parent / "other"
+        extra.touch()
+        reject("unrecognized")
+        extra.unlink()
+        external = self.base / "external"
+        obj.rename(external)
+        obj.symlink_to(external)
+        reject("unrecognized")
+        obj.unlink()
+        os.link(external, obj)
+        reject("unrecognized")
+        self.assertEqual(external.read_bytes(), original)
+
+    def test_adoption_preserves_scratch_and_gc_rechecks_files(self):
+        repo, cache = self.existing()
+        obj = self.scratch_object(cache)
+        fingerprint = (obj.stat().st_ino, obj.read_bytes(), obj.stat().st_mtime_ns)
+        self.assertIn("temporary object", self.cli("adopt", cwd=repo))
+        self.assertFalse(self.store.exists())
+        self.cli("adopt", "--apply", cwd=repo)
+        local = next(self.store.glob("*/local"))
+        moved = local / obj.relative_to(cache)
+        self.assertEqual(fingerprint, (moved.stat().st_ino, moved.read_bytes(), moved.stat().st_mtime_ns))
+        self.assertIn("modified within 24h", self.cli("gc", "--explain", "--apply"))
+        self.cli("restore", "--apply", cwd=repo)
+        self.assertEqual(fingerprint, (obj.stat().st_ino, obj.read_bytes(), obj.stat().st_mtime_ns))
+        self.cli("adopt", "--apply", cwd=repo)
+        age(moved, 2 * DAY)
+        age(moved.parent, 2 * DAY)
+        unrecognized = self.scratch_object(local, "b" * 16, 2 * DAY)
+        unrecognized.write_bytes(b"keep")
+        age(unrecognized, 2 * DAY)
+        recent = self.scratch_object(local, "c" * 16, 60)
+        with moved.open("rb") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.cli("gc", "--apply")
+            self.assertTrue(moved.exists())
+        preview = self.cli("gc", "--explain")
+        self.assertIn("Would remove", preview)
+        self.assertIn("tmp/0123456789abcdef/root_zcu.o", preview)
+        self.assertTrue(moved.exists())
+        self.cli("gc", "--apply")
+        self.assertFalse(moved.parent.exists())
+        self.assertEqual(unrecognized.read_bytes(), b"keep")
+        self.assertTrue(recent.exists())
+        self.assertNotIn("Would remove", self.cli("gc"))
+
+    def test_batch_discovery_conflicts_and_reruns(self):
+        top, first = self.existing("outer repo")
+        child, second = self.existing("outer repo/nested")
+        third, third_cache = self.existing("another")
+        with next(third_cache.glob("o/*/file")).open("wb") as f:
+            f.truncate(2 * 1024**2)
+        (top / "node_modules").mkdir()
+        _, ignored = self.existing("outer repo/node_modules/package")
+        (top / "alias").symlink_to(third)
+        (top / "empty/.zig-cache/h").mkdir(parents=True)
+        (top / "empty/build.zig").touch()
+        (top / "unrelated/.zig-cache").mkdir(parents=True)
+        roots = [str(top), str(child), str(second), str(third)]
+        with next((second / "h").iterdir()).open("rb") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            preview = self.cli("adopt", "--all", *roots, ZCACHE_MAX_MIB="1")
+            self.assertIn("Found 5. Ready: 2 (2.0 MiB)", preview)
+            self.assertIn("exceeds the 1 MiB managed budget", preview)
+            self.assertIn("Skipped: 2. Blocked: 1", preview)
+            self.assertIn("busy", preview)
+            self.assertFalse(self.store.exists())
+            for cache in (first, second, third_cache, ignored):
+                self.assertTrue(cache.exists())
+            result = self.cli("adopt", "--all", "--apply", str(top), str(third), status=2)
+            self.assertIn("Adopted: 2", result)
+            self.assertFalse(first.exists() or third_cache.exists())
+            self.assertTrue(second.exists() and ignored.exists())
+        self.assertIn("Adopted: 1", self.cli("adopt", "--all", "--apply"))
+        self.assertEqual(len(list(self.store.glob("*/local"))), 3)
+        self.assertIn("Adopted: 0", self.cli("adopt", "--all", "--apply"))
+        self.assertTrue(ignored.exists())
+        self.cli("restore", "--apply", str(child))
+        self.assertTrue(second.exists())
+        self.assertFalse(first.exists() or third_cache.exists())
+
+    def test_batch_rejects_duplicate_worktree_destinations(self):
+        repo, cache = self.existing("shared")
+        other = self.checkout(repo)
+        self.env["ZCACHE_WORKTREES"] = "1"
+        result = self.cli("adopt", "--all", "--apply", status=2)
+        self.assertIn("shared worktree destination", result)
+        self.assertIn("Blocked: 2", result)
+        self.assertFalse(self.store.exists())
+        self.assertTrue(cache.exists() and (other / ".zig-cache").exists())
+        self.cli("adopt", "--apply", str(repo))
+        self.assertIn("destination exists", self.cli("adopt", "--all", str(other)))
+
+    def test_batch_scan_failure_precedes_any_moves(self):
+        repo, cache = self.existing()
+        for args in (("restore", "--all"), ("adopt", "--all", "--all"),
+                     ("adopt", "--all", "--apply", str(repo), "absent")):
+            self.cli(*args, status=1)
+        self.assertTrue(cache.exists())
+        self.assertFalse(self.store.exists())
+
     def test_real_adopt_and_restore_preserve_warm_build(self):
         repo = self.base / "warm"
         repo.mkdir()

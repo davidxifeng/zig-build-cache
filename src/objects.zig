@@ -5,6 +5,7 @@ const manifest = @import("manifest.zig");
 const Str = c.Str;
 const Hash = manifest.Hash;
 const Usage = @import("usage.zig").Usage;
+const discovery = @import("discovery.zig");
 const history = @import("history.zig");
 
 pub const Object = struct {
@@ -42,6 +43,7 @@ fn flatSize(app: c.App, objects: c.Dir, key: Hash) !?u64 {
 pub const Plan = struct {
     items: []Object,
     tracked: u64,
+    live_tmp: std.AutoHashMapUnmanaged(@import("scratch.zig").Key, void),
 };
 
 pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage, locks: *manifest.Locks, explain: bool) !Plan {
@@ -92,7 +94,7 @@ pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage,
         try result.append(app.alloc, .{ .key = key, .bytes = bytes, .proof = proof, .last_seen = if (hit) |use| use.last else null });
     }
     std.mem.sort(Object, result.items, {}, Object.older);
-    return .{ .items = result.items, .tracked = tracked };
+    return .{ .items = result.items, .tracked = tracked, .live_tmp = snapshot.live_tmp };
 }
 
 const Estimate = struct {
@@ -138,13 +140,10 @@ const Row = struct {
 };
 
 const Scan = struct {
-    seen: std.StringHashMapUnmanaged(void) = .empty,
     rows: std.ArrayList(Row) = .empty,
     total: u64 = 0,
 
     fn add(self: *Scan, app: c.App, path: Str, cache: c.Dir, supported: bool) !void {
-        const canonical = try cache.realPathFileAlloc(app.io, ".", app.alloc);
-        if ((try self.seen.getOrPut(app.alloc, canonical)).found_existing) return;
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         var scratch = app;
@@ -194,27 +193,10 @@ const Scan = struct {
 pub fn inspect(app: c.App, roots: []const Str) !void {
     const supported = manifest.supported(try app.version());
     var scan: Scan = .{};
-    for (roots) |path| {
-        const dir = try c.Dir.cwd().openDir(app.io, path, c.open_options);
-        defer dir.close(app.io);
-        if (c.eq(std.fs.path.basename(path), ".zig-cache")) {
-            try scan.add(app, path, dir, supported);
-            continue;
-        }
-        var walker = try dir.walkSelectively(app.alloc);
-        defer walker.deinit();
-        while (try walker.next(app.io)) |entry| {
-            if (entry.kind != .directory) continue;
-            if (c.eq(entry.basename, ".zig-cache")) {
-                const cache = try entry.dir.openDir(app.io, entry.basename, c.open_options);
-                defer cache.close(app.io);
-                try scan.add(app, try app.join(&.{ path, entry.path }), cache, supported);
-                continue;
-            }
-            if (entry.basename[0] == '.' or c.eq(entry.basename, "zig-out") or c.eq(entry.basename, "zig-pkg") or
-                c.eq(entry.basename, "node_modules") or c.eq(entry.basename, "target")) continue;
-            try walker.enter(app.io, entry);
-        }
+    for (try discovery.find(app, roots)) |found| {
+        const cache = try c.Dir.cwd().openDir(app.io, found.display, c.open_options);
+        defer cache.close(app.io);
+        try scan.add(app, found.display, cache, supported);
     }
     try scan.report(app);
 }
