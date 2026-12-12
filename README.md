@@ -28,8 +28,8 @@ Then run your usual commands from the appropriate project.
 zig-cache build
 zig-cache build test
 zig-cache stats
-zig-cache gc           # preview
-zig-cache gc --apply   # run the policy now
+zig-cache gc --explain  # preview with reasons
+zig-cache gc --apply    # run the policy now
 ```
 
 To keep typing `zig build` in an interactive Bash or Zsh session, use `alias zig='zig-cache zig'`. Undo it with `unalias zig`. Scripts and editors that invoke Zig directly are unaffected. Keep the executable named `zig-cache` so it can find the real `zig`.
@@ -40,11 +40,19 @@ To keep typing `zig build` in an interactive Bash or Zsh session, use `alias zig
 
 - The wrapper sets [Zig's local cache directory](https://ziglang.org/documentation/master/build.html) for the child process. It handles `build`, `test`, `run`, `build-exe`, `build-lib`, `build-obj`, and `test-obj`. Explicit `--cache-dir` or `ZIG_LOCAL_CACHE_DIR` bypass management. Arguments after `--` are passed to the program.
 - A successful managed invocation triggers a sweep at most once an hour. There is no timer when idle. A failed build keeps its exit status. Manual `gc` previews the policy even during the cooldown.
-- With a matching Zig 0.17.x compiler, the collector reads manifests via `zig cache-cat`. It considers only flat `o/<hash>` directories with ordinary files including a `*_zcu.o` object and no matching manifest reference. Candidates older than 24 hours can be removed. Over budget, newer candidates can go too. This is a heuristic. A missing or unreadable manifest set skips object analysis for that project.
+- After a successful build, the last builder to obtain an exclusive lock reads the binary manifests in `h/` using `std.Build.Cache`. It records each input hash and its observed output in `local/.zig-cache-history-v1` with a checksum and atomic replacement. A cache hit does not create a new generation. The tool never calls `zig cache-cat` during collection.
+- Object-level collection requires proof that the same input now maps to another existing output. It preserves current references, generated inputs, unknown objects, and by default the two most recent distinct generations per input, including the current one. Only ordinary files in flat object directories are eligible. After 24 hours from **observed replacement**, older generations can be removed. Over budget, they can go sooner.
+- Binary decoding requires the exact Zig version used to build the wrapper. Missing, locked or incomplete manifests, inconsistent history, and incompatible compilers cause the collector to skip object pruning. On upgrade from 0.1.0, history starts at the first successful snapshot. Older objects without history remain protected from individual deletion.
 - A managed cache idle for seven days expires as a whole, regardless of compiler version. If the total still exceeds the budget, entire idle caches are evicted in least-recently-used order. Projects used within the last hour are protected from whole-cache eviction. A small identity file stays behind for reuse.
 - Builds share a project lock. Collection skips busy projects and checks last use again under an exclusive lock. Sizes are logical file bytes. Busy caches, recently used projects, and live objects can leave the total above the **soft limit**. Reported bytes may differ from disk blocks freed.
 
-`inspect` searches recursively, skipping symlinks, other hidden directories, `target`, `zig-out`, `zig-pkg`, and `node_modules`. Its candidates are estimates for unmanaged caches. `stats` and `gc` operate only on registered caches.
+`inspect` searches recursively, skipping symlinks, other hidden directories, `target`, `zig-out`, `zig-pkg`, and `node_modules`. Its estimate covers flat object directories without observed references. This is not the amount eligible for GC, which also checks history. `stats` and `gc` operate only on registered caches.
+
+### Reading a decision
+
+If a task produced A, then B, then C, `gc --explain` shows C as referenced and B as generation 2. A is generation 3. Under budget it receives a 24-hour grace period. If the budget is exceeded it is eligible immediately. Rebuilding B promotes it to the current generation. History describes observed replacements, not per-object access times. A retained file does not guarantee that Zig will reuse it.
+
+`gc --explain` is read-only. Add `--apply` to execute and explain the same policy. Whole-project expiry and budget eviction still apply even when object pruning is skipped.
 
 ## Settings
 
@@ -52,6 +60,7 @@ To keep typing `zig build` in an interactive Bash or Zsh session, use `alias zig
 | --- | --- | --- |
 | `ZCACHE_HOME` | `~/.cache/zig-managed` | Absolute private directory. Managed files live in `v1/<key>/local`. |
 | `ZCACHE_MAX_MIB` | `2048` | Positive integer budget across managed local caches. |
+| `ZCACHE_KEEP_GENERATIONS` | `2` | Positive generation count per input, including the current output. |
 | `ZCACHE_WORKTREES` | `0` | Set to `1` to share across trusted Git worktrees. |
 | `ZCACHE_ZIG` | `zig` on PATH | Absolute path to a specific compiler. |
 

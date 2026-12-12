@@ -59,6 +59,12 @@ pub const App = struct {
         return std.Io.Timestamp.now(self.io, .real).toSeconds();
     }
 
+    pub fn generations(self: App) !usize {
+        const n = std.fmt.parseUnsigned(usize, self.env.get("ZCACHE_KEEP_GENERATIONS") orelse "2", 10) catch return error.InvalidGenerations;
+        if (n == 0) return error.InvalidGenerations;
+        return n;
+    }
+
     pub fn limit(self: App) !u64 {
         const n = std.fmt.parseUnsigned(u64, self.env.get("ZCACHE_MAX_MIB") orelse "2048", 10) catch return error.InvalidBudget;
         if (n == 0 or n > std.math.maxInt(u64) / mib) return error.InvalidBudget;

@@ -4,6 +4,7 @@
 const std = @import("std");
 const c = @import("common.zig");
 const store = @import("store.zig");
+const manifest = @import("manifest.zig");
 const objects = @import("objects.zig");
 const Str = c.Str;
 const Dir = c.Dir;
@@ -22,6 +23,7 @@ const Entry = struct {
 const Sweep = struct {
     app: c.App,
     mode: Mode,
+    explain: bool,
     root: Dir,
     now: i64,
     limit: u64,
@@ -39,10 +41,14 @@ const Sweep = struct {
             defer dir.close(app.io);
             if (!try store.lockFile(dir).tryLock(app.io, .exclusive)) {
                 self.busy += 1;
+                if (self.explain) try app.print("Skip {s}  project locked by a build\n", .{entry.name});
                 continue;
             }
             const key = entry.name[0..32].*;
-            const info = store.verify(app, dir, key) catch continue;
+            const info = store.verify(app, dir, key) catch {
+                if (self.explain) try app.print("Skip {s}  unverified owner\n", .{entry.name});
+                continue;
+            };
             const local = dir.openDir(app.io, "local", c.open_options) catch continue;
             defer local.close(app.io);
             const bytes = try app.size(local);
@@ -64,6 +70,7 @@ const Sweep = struct {
             if (info.used.nanoseconds == entry.info.used.nanoseconds) return dir;
         }
         dir.close(io);
+        if (self.explain) try self.app.print("Skip {s}  active or rebuilt during scan\n", .{entry.info.label});
         return null;
     }
 
@@ -83,18 +90,28 @@ const Sweep = struct {
         defer dir.close(app.io);
         const local = try dir.openDir(app.io, "local", c.open_options);
         defer local.close(app.io);
-        const o = local.openDir(app.io, "o", c.open_options) catch return;
+        const o = local.openDir(app.io, "o", c.open_options) catch {
+            if (self.explain) try app.print("  Skip object analysis: no usable object directory\n", .{});
+            return;
+        };
         defer o.close(app.io);
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         var scratch = app;
         scratch.alloc = arena.allocator();
-        const list = objects.candidates(scratch, local, o) catch |err| {
+        const list = objects.candidates(scratch, local, o, self.explain) catch |err| {
             if (self.mode != .automatic) try app.print("Skipped object analysis for {s} ({s})\n", .{ entry.info.label, @errorName(err) });
             return;
         };
         for (list) |obj| {
-            if (self.total <= self.limit and self.now - obj.modified < c.day) break;
+            const expired = self.now - obj.proof.replaced >= c.day;
+            if (!expired and self.total <= self.limit) {
+                if (self.explain) try app.print("  Keep {s}  replaced less than 24h ago, within budget\n", .{&obj.key});
+                continue;
+            }
+            if (self.explain) try app.print("  Generation {d} of {s}  {s}\n", .{
+                obj.proof.generation, &obj.proof.input, if (expired) "superseded for 24h" else "over budget",
+            });
             try self.remove(o, &obj.key, obj.bytes, entry.info.label);
             entry.bytes -|= obj.bytes;
         }
@@ -105,6 +122,9 @@ const Sweep = struct {
         defer dir.close(self.app.io);
         const local = try dir.openDir(self.app.io, "local", c.open_options);
         local.close(self.app.io);
+        if (self.explain) try self.app.print("  Whole cache: {s}\n", .{
+            if (self.now - entry.info.used.toSeconds() >= 7 * c.day) "idle for 7 days" else "over budget, least recently used",
+        });
         try self.remove(dir, "local", entry.bytes, entry.info.label);
     }
 
@@ -119,16 +139,20 @@ const Sweep = struct {
             }
         } else {
             for (entries) |*entry| {
+                if (self.explain) try self.app.print("Project {s}  Zig {s}\n", .{ entry.info.label, entry.info.version });
                 if (self.now - entry.info.used.toSeconds() >= 7 * c.day) {
                     try self.evict(entry.*);
                     entry.bytes = 0;
-                } else if (std.mem.startsWith(u8, compiler, "0.17.") and c.eq(entry.info.version, compiler)) {
+                } else if (manifest.supported(compiler) and c.eq(entry.info.version, compiler)) {
                     try self.trim(entry);
-                }
+                } else if (self.explain) try self.app.print("  Skip object analysis: compiler mismatch\n", .{});
             }
             for (entries) |entry| {
                 if (self.total <= self.limit) break;
-                if (entry.bytes > 0 and self.now - entry.info.used.toSeconds() >= c.hour) try self.evict(entry);
+                if (entry.bytes == 0) continue;
+                if (self.now - entry.info.used.toSeconds() >= c.hour) {
+                    try self.evict(entry);
+                } else if (self.explain) try self.app.print("Keep project {s}  used within the last hour\n", .{entry.info.label});
             }
         }
         if (self.mode == .automatic) return;
@@ -144,7 +168,8 @@ const Sweep = struct {
     }
 };
 
-pub fn run(app: c.App, mode: Mode, compiler: Str) !void {
+pub fn run(app: c.App, mode: Mode, compiler: Str, explain: bool) !void {
+    _ = try app.generations();
     const limit = try app.limit();
     const root = Dir.cwd().openDir(app.io, app.root, c.open_options) catch |err| switch (err) {
         error.FileNotFound => return app.print("No managed caches in {s}.\n", .{app.root}),
@@ -164,7 +189,7 @@ pub fn run(app: c.App, mode: Mode, compiler: Str) !void {
             if (age >= 0 and age < c.hour) return;
         } else |err| if (err != error.FileNotFound) return err;
     }
-    var collector = Sweep{ .app = app, .mode = mode, .root = root, .now = now, .limit = limit };
+    var collector = Sweep{ .app = app, .mode = mode, .explain = explain, .root = root, .now = now, .limit = limit };
     try collector.sweep(compiler);
     if (mode == .automatic) {
         root.deleteFile(app.io, stamp) catch |err| if (err != error.FileNotFound) return err;
