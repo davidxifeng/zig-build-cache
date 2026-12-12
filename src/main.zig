@@ -4,13 +4,16 @@ const objects = @import("objects.zig");
 const store = @import("store.zig");
 const manifest = @import("manifest.zig");
 const history = @import("history.zig");
+const usage = @import("usage.zig");
+const trace = @import("trace.zig");
 const gc = @import("gc.zig");
 const Str = c.Str;
-const version = "0.2.0";
+const version = "0.3.0";
 const help =
-    \\zig-cache 0.2.0  |  Manage local Zig build caches
+    \\zig-cache 0.3.0  |  Manage local Zig build caches
     \\
     \\  zig-cache build [args...]        Build with a managed cache
+    \\  zig-cache trace [step] [-D...]   Build and record generated outputs
     \\  zig-cache zig <command> ...      Forward any Zig invocation (for aliases)
     \\  zig-cache inspect [paths...]     Find existing .zig-cache trees, read only
     \\  zig-cache stats                  List managed projects and logical sizes
@@ -35,31 +38,38 @@ fn manages(args: []const Str) bool {
     return false;
 }
 
-fn invoke(app: c.App, args: []const Str) !u8 {
+fn invoke(app: c.App, args: []const Str, tracing: bool) !u8 {
     const argv = try app.alloc.alloc(Str, args.len + 1);
     argv[0] = app.zig;
     @memcpy(argv[1..], args);
-    if (!manages(args) or app.env.get("ZIG_LOCAL_CACHE_DIR") != null) {
+    if (tracing and app.env.get("ZIG_LOCAL_CACHE_DIR") != null) return error.UnmanagedTrace;
+    if (!tracing and (!manages(args) or app.env.get("ZIG_LOCAL_CACHE_DIR") != null)) {
         return std.process.replace(app.io, .{ .argv = argv });
     }
     _ = try app.limit();
     _ = try app.generations();
     const compiler = try app.version();
-    const desc = try store.describe(app, compiler, try store.project(app, args));
+    if (tracing and !manifest.supported(compiler)) return error.UnsupportedTrace;
+    const base = try store.project(app, args);
+    const desc = try store.describe(app, compiler, base);
     const key = store.keyFor(desc);
     const term = block: {
         const lease = try store.acquire(app, desc);
         defer lease.close(app.io);
         var env = try app.env.clone(app.alloc);
         try env.put("ZIG_LOCAL_CACHE_DIR", try app.join(&.{ app.root, &key, "local" }));
-        var child = try std.process.spawn(app.io, .{
-            .argv = argv,
-            .environ_map = &env,
-            .inherit_dirs = &.{lease},
-        });
-        const result = try child.wait(app.io);
+        var outputs: trace.Outputs = .empty;
+        const result = if (tracing) try trace.run(app, &env, lease, args[1..], &outputs) else normal: {
+            var child = try std.process.spawn(app.io, .{
+                .argv = argv,
+                .environ_map = &env,
+                .inherit_dirs = &.{lease},
+            });
+            break :normal try child.wait(app.io);
+        };
         store.lockFile(lease).setTimestampsNow(app.io) catch |err| std.log.warn("last use: {s}", .{@errorName(err)});
         if (result == .exited and result.exited == 0 and manifest.supported(compiler)) {
+            if (tracing) try usage.record(app, lease, store.keyFor(base), &outputs);
             history.record(app, lease) catch |err| switch (err) {
                 error.FileNotFound, error.NoManifests, error.IncompleteManifest => {},
                 else => std.log.warn("cache history skipped ({s})", .{@errorName(err)}),
@@ -82,7 +92,9 @@ fn command(app: c.App, args: []const Str) !u8 {
     if (args.len == 0 or c.eq(args[0], "--help") or c.eq(args[0], "-h")) {
         try app.out.writeAll(help);
     } else if (c.eq(args[0], "zig")) {
-        return invoke(app, args[1..]);
+        return invoke(app, args[1..], false);
+    } else if (c.eq(args[0], "trace")) {
+        return invoke(app, args, true);
     } else if (c.eq(args[0], "inspect")) {
         try objects.inspect(app, if (args.len == 1) &.{"."} else args[1..]);
     } else if (c.eq(args[0], "gc")) {
@@ -115,7 +127,7 @@ fn command(app: c.App, args: []const Str) !u8 {
         try app.print("zig-cache {s}\n", .{version});
     } else if (c.eq(args[0], "stats") or c.eq(args[0], "doctor")) {
         return error.InvalidArguments;
-    } else return invoke(app, args);
+    } else return invoke(app, args, false);
     return 0;
 }
 
@@ -136,6 +148,9 @@ pub fn main(init: std.process.Init) u8 {
     var writer = std.Io.File.stdout().writerStreaming(init.io, &buf);
     const code = run(init, &writer.interface) catch |err| {
         const message = switch (err) {
+            error.InvalidTraceArguments => "use trace [non-interactive step] [-D...], use build for run or other flags",
+            error.UnmanagedTrace => "trace requires a managed cache, unset ZIG_LOCAL_CACHE_DIR",
+            error.UnsupportedTrace => "trace requires Zig " ++ @import("builtin").zig_version_string,
             error.InvalidBudget => "InvalidBudget: ZCACHE_MAX_MIB must be a positive integer",
             error.InvalidGcArguments => "InvalidGcArguments: use gc [--explain] [--apply]",
             error.InvalidGenerations => "ZCACHE_KEEP_GENERATIONS must be a positive integer",
@@ -160,6 +175,8 @@ test "explicit cache settings win but program arguments are opaque" {
 }
 
 test {
+    _ = usage;
+    _ = trace;
     _ = manifest;
     _ = history;
     _ = objects;

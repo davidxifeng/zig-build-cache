@@ -4,16 +4,22 @@ const c = @import("common.zig");
 const manifest = @import("manifest.zig");
 const Str = c.Str;
 const Hash = manifest.Hash;
+const Usage = @import("usage.zig").Usage;
 const history = @import("history.zig");
 
 pub const Object = struct {
     key: Hash,
     bytes: u64,
     proof: history.Proof,
+    last_seen: ?i64,
+
+    pub fn since(self: Object) i64 {
+        return @max(self.proof.replaced, self.last_seen orelse 0);
+    }
 
     fn older(_: void, a: Object, b: Object) bool {
-        if (a.proof.replaced == b.proof.replaced) return std.mem.lessThan(u8, &a.key, &b.key);
-        return a.proof.replaced < b.proof.replaced;
+        if (a.since() == b.since()) return std.mem.lessThan(u8, &a.key, &b.key);
+        return a.since() < b.since();
     }
 };
 
@@ -33,7 +39,13 @@ fn flatSize(app: c.App, objects: c.Dir, key: Hash) !?u64 {
     return if (bytes == 0) null else bytes;
 }
 
-pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, explain: bool) ![]Object {
+pub const Plan = struct {
+    items: []Object,
+    tracked: u64,
+};
+
+pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage, explain: bool) !Plan {
+    var tracked: u64 = 0;
     const snapshot = try manifest.Snapshot.read(app, cache);
     const proofs = try history.proofs(app, cache, objects, &snapshot);
     const keep = try app.generations();
@@ -42,6 +54,16 @@ pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, explain: bool) ![]Ob
     while (try iter.next(app.io)) |entry| {
         if (entry.kind != .directory or !c.isHash(entry.name)) continue;
         const key = entry.name[0..32].*;
+        const hit = usage.seen.get(key);
+        if (hit) |use| {
+            const dir = try objects.openDir(app.io, &key, c.open_options);
+            defer dir.close(app.io);
+            tracked += try app.size(dir);
+            if (use.pinned) {
+                if (explain) try app.print("  Keep {s}  latest trace for a checkout (last seen {d})\n", .{ &key, use.last });
+                continue;
+            }
+        }
         if (snapshot.live.contains(key)) {
             if (explain) try app.print("  Keep {s}  referenced by a manifest\n", .{&key});
             continue;
@@ -58,10 +80,10 @@ pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, explain: bool) ![]Ob
             if (explain) try app.print("  Keep {s}  empty or non-regular output\n", .{&key});
             continue;
         };
-        try result.append(app.alloc, .{ .key = key, .bytes = bytes, .proof = proof });
+        try result.append(app.alloc, .{ .key = key, .bytes = bytes, .proof = proof, .last_seen = if (hit) |use| use.last else null });
     }
     std.mem.sort(Object, result.items, {}, Object.older);
-    return result.items;
+    return .{ .items = result.items, .tracked = tracked };
 }
 
 const Scan = struct {

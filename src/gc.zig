@@ -5,6 +5,7 @@ const std = @import("std");
 const c = @import("common.zig");
 const store = @import("store.zig");
 const manifest = @import("manifest.zig");
+const usage = @import("usage.zig");
 const objects = @import("objects.zig");
 const Str = c.Str;
 const Dir = c.Dir;
@@ -14,6 +15,7 @@ const Entry = struct {
     key: store.Key,
     info: store.Info,
     bytes: u64,
+    trace: ?usage.Summary = null,
     fn older(_: void, a: Entry, b: Entry) bool {
         if (a.info.used.nanoseconds == b.info.used.nanoseconds) return std.mem.lessThan(u8, &a.key, &b.key);
         return a.info.used.nanoseconds < b.info.used.nanoseconds;
@@ -52,7 +54,8 @@ const Sweep = struct {
             const local = dir.openDir(app.io, "local", c.open_options) catch continue;
             defer local.close(app.io);
             const bytes = try app.size(local);
-            try result.append(app.alloc, .{ .key = key, .info = info, .bytes = bytes });
+            const trace = if (self.mode == .stats) usage.summarize(app, local, self.now) catch null else null;
+            try result.append(app.alloc, .{ .key = key, .info = info, .bytes = bytes, .trace = trace });
             self.total += bytes;
         }
         std.mem.sort(Entry, result.items, {}, Entry.older);
@@ -99,21 +102,29 @@ const Sweep = struct {
         defer arena.deinit();
         var scratch = app;
         scratch.alloc = arena.allocator();
-        const list = objects.candidates(scratch, local, o, self.explain) catch |err| {
+        const traces = usage.load(scratch, local, self.now) catch {
+            if (self.mode != .automatic) try app.print("Skipped object analysis for {s} (InvalidUsage)\n", .{entry.info.label});
+            return;
+        };
+        if (self.explain) try traces.summary().report(app);
+        var plan = objects.candidates(scratch, local, o, &traces, self.explain) catch |err| {
             if (self.mode != .automatic) try app.print("Skipped object analysis for {s} ({s})\n", .{ entry.info.label, @errorName(err) });
             return;
         };
-        for (list) |obj| {
-            const expired = self.now - obj.proof.replaced >= c.day;
-            if (!expired and self.total <= self.limit) {
+        if (self.explain and traces.peak > 0) try app.print("  Tracked on disk: {d:.2} MiB\n", .{c.sizeMiB(plan.tracked)});
+        for (plan.items) |obj| {
+            const expired = self.now - obj.since() >= c.day;
+            const pressure = obj.last_seen != null and plan.tracked > traces.budget();
+            if (!expired and !pressure and self.total <= self.limit) {
                 if (self.explain) try app.print("  Keep {s}  replaced less than 24h ago, within budget\n", .{&obj.key});
                 continue;
             }
             if (self.explain) try app.print("  Generation {d} of {s}  {s}\n", .{
-                obj.proof.generation, &obj.proof.input, if (expired) "superseded for 24h" else "over budget",
+                obj.proof.generation, &obj.proof.input, if (expired) "superseded for 24h" else if (pressure) "over trace budget" else "over budget",
             });
             try self.remove(o, &obj.key, obj.bytes, entry.info.label);
             entry.bytes -|= obj.bytes;
+            if (obj.last_seen != null) plan.tracked -|= obj.bytes;
         }
     }
 
@@ -121,7 +132,17 @@ const Sweep = struct {
         const dir = try self.reacquire(entry) orelse return;
         defer dir.close(self.app.io);
         const local = try dir.openDir(self.app.io, "local", c.open_options);
-        local.close(self.app.io);
+        defer local.close(self.app.io);
+        if (self.now - entry.info.used.toSeconds() < 7 * c.day) {
+            const summary = usage.summarize(self.app, local, self.now) catch {
+                if (self.explain) try self.app.print("Keep project {s}  unreadable trace data\n", .{entry.info.label});
+                return;
+            };
+            if (summary.peak > 0) {
+                if (self.explain) try self.app.print("Keep project {s}  traced within 24h\n", .{entry.info.label});
+                return;
+            }
+        }
         if (self.explain) try self.app.print("  Whole cache: {s}\n", .{
             if (self.now - entry.info.used.toSeconds() >= 7 * c.day) "idle for 7 days" else "over budget, least recently used",
         });
@@ -136,6 +157,7 @@ const Sweep = struct {
                 try self.app.print("{d:>9.1} MiB  {d}h idle  Zig {s}  {s}\n", .{
                     c.sizeMiB(entry.bytes), idle, entry.info.version, entry.info.label,
                 });
+                if (entry.trace) |t| try t.report(self.app) else try self.app.print("  Invalid trace data\n", .{});
             }
         } else {
             for (entries) |*entry| {

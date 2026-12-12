@@ -7,7 +7,7 @@ const manifest = @import("manifest.zig");
 const Hash = manifest.Hash;
 const Allocator = std.mem.Allocator;
 const filename = ".zig-cache-history-v1";
-const max_bytes = 16 * c.mib;
+const index = @import("index.zig");
 
 const Version = struct {
     output: Hash,
@@ -24,17 +24,9 @@ pub const Proof = struct {
 };
 pub const Proofs = std.AutoHashMapUnmanaged(Hash, Proof);
 
-fn checksum(bytes: c.Str) [64]u8 {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-    return std.fmt.bytesToHex(digest, .lower);
-}
-
 fn decode(a: Allocator, bytes: c.Str) !Tasks {
-    if (bytes.len < 65 or bytes[64] != '\n' or !c.eq(&checksum(bytes[65..]), bytes[0..64]))
-        return error.InvalidHistory;
     var tasks: Tasks = .empty;
-    var lines = std.mem.tokenizeScalar(u8, bytes[65..], '\n');
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
     while (lines.next()) |line| {
         if (line.len < 67 or line[32] != ' ' or line[65] != ' ' or
             !c.isHash(line[0..32]) or !c.isHash(line[33..65])) return error.InvalidHistory;
@@ -51,15 +43,7 @@ fn decode(a: Allocator, bytes: c.Str) !Tasks {
 }
 
 fn load(app: c.App, local: c.Dir) !Tasks {
-    const st = local.statFile(app.io, filename, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return .empty,
-        else => return err,
-    };
-    if (st.kind != .file or st.nlink != 1 or st.size > max_bytes) return error.InvalidHistory;
-    const file = try local.openFile(app.io, filename, .{ .follow_symlinks = false });
-    defer file.close(app.io);
-    const bytes = try app.alloc.alloc(u8, @intCast(st.size));
-    if (try file.readPositionalAll(app.io, bytes, 0) != bytes.len) return error.InvalidHistory;
+    const bytes = (index.read(app, local, filename) catch return error.InvalidHistory) orelse return .empty;
     return decode(app.alloc, bytes);
 }
 
@@ -69,15 +53,10 @@ fn save(app: c.App, local: c.Dir, tasks: *const Tasks) !void {
     while (iter.next()) |task| {
         for (task.value_ptr.items) |item| {
             try body.print(app.alloc, "{s} {s} {d}\n", .{ task.key_ptr, &item.output, item.replaced });
-            if (body.items.len + 65 > max_bytes) return error.HistoryTooLarge;
+            if (body.items.len + 65 > index.max_bytes) return error.HistoryTooLarge;
         }
     }
-    var file = try local.createFileAtomic(app.io, filename, .{ .replace = true });
-    defer file.deinit(app.io);
-    try file.file.writeStreamingAll(app.io, &checksum(body.items));
-    try file.file.writeStreamingAll(app.io, "\n");
-    try file.file.writeStreamingAll(app.io, body.items);
-    try file.replace(app.io);
+    try index.write(app, local, filename, body.items);
 }
 
 fn advance(a: Allocator, versions: *Versions, output: Hash, now: i64) !bool {

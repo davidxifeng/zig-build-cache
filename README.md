@@ -36,6 +36,25 @@ To keep typing `zig build` in an interactive Bash or Zsh session, use `alias zig
 
 **Existing caches stay in place.** Your first managed build starts with a fresh local cache and can temporarily use more space. Neither inspection nor collection deletes a project's existing `.zig-cache`, Zig's global cache, package sources, or installed outputs. Tests using `std.testing.tmpDir` can still create an empty `.zig-cache/tmp`.
 
+## Measure outputs with trace
+
+Use `trace` in place of `build` for a non-interactive step when you want a per-project budget.
+
+```sh
+zig-cache trace                          # default build step
+zig-cache trace test -Doptimize=Debug    # one named step
+zig-cache stats
+zig-cache gc --explain
+```
+
+Each invocation runs one real build through Zig's build system protocol (`zig build --listen=-`). It requires the exact compiler version used to build the wrapper. The protocol uses stdin and stdout. Use `zig-cache build` for interactive steps, `run`, multiple steps, watch mode and options other than `-D...`. Zig may expose fewer diagnostics in protocol mode. Failed steps return a nonzero status without retrying or publishing a sample.
+
+A successful trace lists the distinct local `o/<hash>` directories reported by Zig, including outputs reported on warm builds. The timestamp records when the build reported those outputs. It cannot identify every compiler read or distinguish hits from recompilation. Ordinary builds continue to update manifest history only.
+
+- `stats` shows the peak logical size of one traced build in the last 24 hours. Twice that peak is the project's soft budget. For example, a 40 MiB peak gives an 80 MiB budget. Only distinct traced directories still on disk count against it. Crossing it can shorten the grace period for traced older generations. All manifest and generation checks still apply.
+- Each checkout keeps the outputs of its latest nonempty trace within that window, including when `ZCACHE_WORKTREES=1` shares a cache. Recent traces also prevent whole-project eviction under global budget pressure. After 24 hours without samples the ordinary policy applies.
+- The checksummed `local/.zig-cache-usage-v1` index is replaced atomically. Repeated identical observations refresh their timestamp. Unreadable trace data blocks object pruning and pressure eviction. Seven-day idle expiry still applies.
+
 ## What gets collected
 
 - The wrapper sets [Zig's local cache directory](https://ziglang.org/documentation/master/build.html) for the child process. It handles `build`, `test`, `run`, `build-exe`, `build-lib`, `build-obj`, and `test-obj`. Explicit `--cache-dir` or `ZIG_LOCAL_CACHE_DIR` bypass management. Arguments after `--` are passed to the program.
@@ -50,9 +69,9 @@ To keep typing `zig build` in an interactive Bash or Zsh session, use `alias zig
 
 ### Reading a decision
 
-If a task produced A, then B, then C, `gc --explain` shows C as referenced and B as generation 2. A is generation 3. Under budget it receives a 24-hour grace period. If the budget is exceeded it is eligible immediately. Rebuilding B promotes it to the current generation. History describes observed replacements, not per-object access times. A retained file does not guarantee that Zig will reuse it.
+If a task produced A, then B, then C, `gc --explain` shows C as referenced and B as generation 2. A is generation 3. Under budget it receives a 24-hour grace period. If the budget is exceeded it is eligible immediately. Rebuilding B promotes it to the current generation. Manifest history alone only describes observed replacements. A retained file does not guarantee that Zig will reuse it.
 
-`gc --explain` is read-only. Add `--apply` to execute and explain the same policy. Whole-project expiry and budget eviction still apply even when object pruning is skipped.
+`gc --explain` is read-only. Add `--apply` to execute and explain the same policy. Whole-project expiry and budget eviction are evaluated separately, with the trace protections described above.
 
 ## Settings
 

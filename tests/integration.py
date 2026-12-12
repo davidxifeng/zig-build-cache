@@ -56,6 +56,18 @@ esac
         self.assertTrue(path.is_dir())
         return path
 
+    def checkout(self, repo):
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                            "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+                           cwd=repo, check=True, capture_output=True)
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-qm", "create demo")
+        other = self.base / "second checkout"
+        git("worktree", "add", "--detach", str(other))
+        return other
+
     def test_passthrough_and_exit_codes(self):
         self.assertEqual(self.cli("zig", "version", real=True).strip(),
                          subprocess.check_output(["zig", "version"], text=True).strip())
@@ -151,6 +163,89 @@ esac
         self.assertFalse(self.store.exists())
         self.assertTrue((self.base / "native/.zig-cache/data").exists())
 
+    def test_trace_requires_managed_noninteractive_build(self):
+        for args in (("run",), ("--watch",), ("test", "install"), ("--cache-dir", "tmp")):
+            self.assertIn("use trace", self.cli("trace", *args, status=1))
+        self.assertIn("managed cache", self.cli("trace", ZIG_LOCAL_CACHE_DIR="manual", status=1))
+        self.stub.write_text('#!/bin/sh\necho 0.16.0\n')
+        self.assertIn("requires Zig", self.cli("trace", status=1))
+        self.assertFalse((self.store / ".last-gc").exists())
+
+    def test_trace_success_failure_and_cache_hits(self):
+        repo = self.base / "trace_demo"
+        repo.mkdir()
+        subprocess.run(["zig", "init"], cwd=repo, env=self.env, check=True, capture_output=True)
+        def trace(*args, status=0):
+            return self.cli("trace", *args, cwd=repo, real=True, status=status)
+        cold = trace("test", "-Doptimize=Debug")
+        self.assertIn("Trace:", cold)
+        local = next(self.store.glob("*/local"))
+        usage = local / ".zig-cache-usage-v1"
+        keys = re.findall(r"o/([0-9a-f]{32})", cold)
+        self.assertTrue(keys)
+        self.assertEqual(len(keys), len(set(keys)))
+        for key in keys:
+            self.assertTrue((local / "o" / key).is_dir())
+        self.assertEqual(cold, trace("test", "-Doptimize=Debug"))
+        self.assertEqual(2, len(usage.read_text().splitlines()))
+        self.assertIn("cached", self.cli("build", "test", "--summary", "all", cwd=repo, real=True))
+        before = usage.read_bytes()
+        history = local / ".zig-cache-history-v1"
+        prior = history.read_bytes()
+        (self.store / ".last-gc").unlink()
+        self.assertIn("unknown build step", trace("bogus", status=1))
+        (repo / "src/main.zig").write_text("invalid syntax")
+        self.assertIn("error:", trace(status=1))
+        (repo / "build.zig").write_text("invalid syntax")
+        self.assertIn("error:", trace(status=1))
+        self.assertEqual(before, usage.read_bytes())
+        self.assertEqual(prior, history.read_bytes())
+        self.assertFalse((self.store / ".last-gc").exists())
+
+    def test_trace_budget_and_shared_checkout_pins(self):
+        self.env.update(ZCACHE_WORKTREES="1")
+        repo = self.base / "demo"
+        repo.mkdir()
+        subprocess.run(["zig", "init"], cwd=repo, env=self.env, check=True, capture_output=True)
+        other = self.checkout(repo)
+        def revision(path, name):
+            (path / "src/main.zig").write_text(
+                'pub fn main() void { @import("std").debug.print("' + name + '", .{}); }\n')
+            result = self.cli("trace", cwd=path, real=True)
+            return re.search(r"o/([0-9a-f]{32})", result)[1]
+        first = revision(repo, "first")
+        second = revision(other, "second")
+        third = revision(other, "third")
+        fourth = revision(other, "fourth")
+        self.assertEqual(1, len(list(self.store.glob("*/local"))))
+        local = next(self.store.glob("*/local"))
+        self.assertIn("2 checkouts", self.cli("stats"))
+        usage = local / ".zig-cache-usage-v1"
+        before = usage.read_bytes()
+        plan = self.cli("gc", "--explain", real=True)
+        self.assertIn("over trace budget", plan)
+        self.assertIn(first + "  latest trace", plan)
+        self.assertIn(second, plan)
+        self.assertEqual(before, usage.read_bytes())
+        usage.write_bytes(before[:-1])
+        self.assertIn("InvalidUsage", self.cli("gc", "--apply", real=True, ZCACHE_MAX_MIB="1"))
+        self.assertTrue((local / "o" / second).exists())
+        usage.write_bytes(before)
+        self.assertIn(second, self.cli("gc", "--apply", real=True))
+        self.assertFalse((local / "o" / second).exists())
+        for key in (first, third, fourth):
+            self.assertTrue((local / "o" / key).exists())
+        age(local.parent, 7200)
+        self.cli("gc", "--apply", real=True, ZCACHE_MAX_MIB="1")
+        self.assertTrue((local / "o" / first).exists())
+        # Expire all observations. Ordinary generation and project rules resume.
+        aged = re.sub(rb"^\d+ ", b"1 ", before.split(b"\n", 1)[1], flags=re.M)
+        usage.write_bytes(hashlib.sha256(aged).hexdigest().encode() + b"\n" + aged)
+        self.assertNotIn("Trace (24h)", self.cli("stats"))
+        self.assertNotIn("Would remove", self.cli("gc", real=True))
+        self.cli("gc", "--apply", real=True, ZCACHE_MAX_MIB="1")
+        self.assertFalse(local.exists())
+
     def test_linux_target_without_zcu_objects(self):
         # ELF outputs can be plain executables with no sibling *_zcu.o.
         repo = self.base / "linuxdemo"
@@ -172,18 +267,10 @@ esac
         self.env.update(ZCACHE_MAX_MIB="1", ZCACHE_WORKTREES="1")
         repo = self.base / "demo"
         repo.mkdir()
-        def git(*args):
-            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                            "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
-                           cwd=repo, check=True, capture_output=True)
         subprocess.run(["zig", "init"], cwd=repo, env=self.env, check=True, capture_output=True)
         source = repo / "src/main.zig"
         source.write_text('pub fn main() void { @import("std").debug.print("first", .{}); }\n')
-        git("init", "-q")
-        git("add", ".")
-        git("commit", "-qm", "create demo")
-        other = self.base / "second checkout"
-        git("worktree", "add", "--detach", str(other))
+        other = self.checkout(repo)
         def build(cwd, expected):
             result = self.cli("build", "--summary", "all", real=True, cwd=cwd)
             output = subprocess.run([cwd / "zig-out/bin/demo"], capture_output=True, check=True)
