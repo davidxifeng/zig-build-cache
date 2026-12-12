@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import os
 import re
+import resource
 import shutil
 import struct
 from pathlib import Path
@@ -658,6 +659,33 @@ exit "${STATUS:-0}"
         obj = put(f"o/{key}/input.o", b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x01" + bytes(64))
         age(directory, 40 * DAY)
         return root, owner, marker, obj, put
+
+    def test_descriptor_limits_for_global_gc_and_adoption(self):
+        root, owner, marker, obj, put = self.paired_fixture()
+        repo, cache = self.existing()
+        for i in range(80):
+            put(f"h/{i:032x}", b"")
+            (cache / "h" / f"{i:032x}").write_bytes(b"\0")
+        for i in range(20):
+            self.scratch_object(cache, key=f"{i:016x}")
+        original = resource.getrlimit(resource.RLIMIT_NOFILE)
+        def limited(*args, hard, status):
+            def lower():
+                resource.setrlimit(resource.RLIMIT_NOFILE, (32, hard))
+            result = subprocess.run([BIN, *args], cwd=self.base, text=True, capture_output=True,
+                                    env={**self.env, "ZCACHE_ZIG": str(self.stub)},
+                                    preexec_fn=lower, timeout=20)
+            self.assertEqual(result.returncode, status, result.stderr)
+            return result.stdout + result.stderr
+        args = ("global", "gc", "--objects")
+        before = owner.read_bytes()
+        self.assertIn("file limit", limited(*args, "--apply", hard=32, status=1))
+        self.assertEqual(owner.read_bytes(), before)
+        self.assertTrue(obj.exists())
+        self.assertIn("Preview: 1 paired", limited(*args, hard=256, status=0))
+        self.assertIn("Would move", limited("adopt", repo, hard=256, status=0))
+        self.assertTrue(cache.is_dir())
+        self.assertEqual(original, resource.getrlimit(resource.RLIMIT_NOFILE))
 
     def test_object_gc_preserves_other_caches_and_manifest_identity(self):
         root, owner, marker, obj, put = self.paired_fixture()

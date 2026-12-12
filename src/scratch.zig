@@ -101,9 +101,11 @@ pub const Inventory = struct {
         self.tmp = try openTmp(app, cache);
         const tmp = self.tmp orelse return;
         const now = app.now();
+        var budget: c.DescriptorBudget = .{};
         var iter = tmp.iterate();
         while (try iter.next(app.io)) |entry| {
             if (entry.kind != .directory or !isKey(entry.name)) return error.NonemptyScratch;
+            budget.prepare(self.items.items.len * 2);
             try self.items.ensureUnusedCapacity(app.alloc, 1);
             const item = try Item.open(app, tmp, entry.name[0..16].*);
             self.items.appendAssumeCapacity(item);

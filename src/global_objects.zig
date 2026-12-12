@@ -68,6 +68,7 @@ const Graph = struct {
             if (!c.isHash(hex)) return error.InvalidGlobalLayout;
             const input = hex[0..32].*;
             try self.deps.live.put(app.alloc, input, {});
+            if (locks) |held| held.prepare();
             const file = try h.openFile(app.io, entry.name, .{
                 .follow_symlinks = false,
                 .mode = if (apply) .read_write else .read_only,
@@ -245,6 +246,21 @@ fn less(_: void, a: Key, b: Key) bool {
     return std.mem.lessThan(u8, &a, &b);
 }
 
+// If the hard limit leaves no room for the largest payload, fail before
+// touching even a one-file output. The collector runs single-threaded.
+fn checkHeadroom(io: std.Io, o: Dir) !void {
+    var handles: [4]Dir = undefined;
+    var opened: usize = 0;
+    defer for (handles[0..opened]) |dir| dir.close(io);
+    for (&handles) |*handle| {
+        handle.* = o.openDir(io, ".", c.open_options) catch |err| switch (err) {
+            error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => return error.GlobalLockLimit,
+            else => return err,
+        };
+        opened += 1;
+    }
+}
+
 pub fn collect(app: c.App, opts: global.Options) !void {
     const cache = try global.open(app) orelse return;
     const io = app.io;
@@ -268,6 +284,7 @@ pub fn collect(app: c.App, opts: global.Options) !void {
         error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => return error.GlobalLockLimit,
         else => return err,
     };
+    try checkHeadroom(io, o);
     var sweep = Sweep{
         .app = app,
         .cache = cache,

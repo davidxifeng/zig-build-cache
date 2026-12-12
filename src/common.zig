@@ -101,3 +101,30 @@ test "cache keys are lowercase 128-bit hex" {
     try std.testing.expect(!isHash("../3456789abcdef0123456789abcdef"));
     try std.testing.expect(!isHash("123456789abcdef0123456789abcdef"));
 }
+
+pub const DescriptorBudget = struct {
+    next_check: usize = 0,
+
+    // Keep every lock until the operation ends. On low-limit shells grow
+    // only this process's soft limit as the lock set grows. Keep room for
+    // directory handles, inherited files and the output under inspection.
+    pub fn prepare(self: *DescriptorBudget, held: usize) void {
+        if (held < self.next_check) return;
+        const reserve = 32;
+        self.next_check = held + 16;
+        const builtin = @import("builtin");
+        var limit = std.posix.getrlimit(.NOFILE) catch return;
+        if (limit.cur == limit.max) {
+            self.next_check = std.math.maxInt(usize);
+            return;
+        }
+        if (held + reserve >= limit.cur) {
+            const desired = @max(held + reserve * 2, limit.cur *| 2);
+            const ceiling = if (builtin.os.tag.isDarwin()) @min(std.c.OPEN_MAX, limit.max) else limit.max;
+            if (ceiling <= limit.cur) return;
+            limit.cur = @min(ceiling, desired);
+            std.posix.setrlimit(.NOFILE, limit) catch return;
+        }
+        self.next_check = @intCast(limit.cur -| reserve);
+    }
+};

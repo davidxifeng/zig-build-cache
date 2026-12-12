@@ -186,6 +186,7 @@ fn migrate(app: c.App, compiler: Str, direction: Direction, apply: bool, path: S
     var bytes: u64 = undefined;
     if (adopting) {
         try temp.collect(app, cache);
+        locks.additional = temp.items.items.len * 2;
         const info = try validate(app, cache, &locks);
         bytes = info.bytes + temp.bytes;
         if (temp.items.items.len > 0) try app.print("Preserve {d} temporary object{s} ({d:.2} MiB) during adoption.\n", .{ temp.items.items.len, if (temp.items.items.len == 1) "" else "s", c.sizeMiB(temp.bytes) });

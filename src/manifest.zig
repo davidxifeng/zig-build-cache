@@ -16,6 +16,12 @@ pub fn supported(version: c.Str) bool {
 // Managed scans hold only unfinished files. Adoption holds every manifest.
 pub const Locks = struct {
     files: std.ArrayList(std.Io.File) = .empty,
+    budget: c.DescriptorBudget = .{},
+    additional: usize = 0,
+
+    pub fn prepare(self: *Locks) void {
+        self.budget.prepare(self.additional + self.files.items.len);
+    }
 
     pub fn release(self: *Locks, app: c.App) void {
         for (self.files.items) |file| file.close(app.io);
@@ -113,6 +119,7 @@ pub const Snapshot = struct {
             if (entry.kind != .file) return error.InvalidManifest;
             if (c.eq(entry.name, "timestamp")) continue;
             if (!c.isHash(entry.name)) return error.InvalidManifest;
+            if (mode == .move) mode.move.prepare();
             const file = try h.openFile(app.io, entry.name, .{
                 .follow_symlinks = false,
                 .lock = if (mode == .inspect) .shared else .exclusive,
