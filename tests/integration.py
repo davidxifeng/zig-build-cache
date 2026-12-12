@@ -1,0 +1,188 @@
+"""Black-box tests. Only disposable caches and repositories are modified."""
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import unittest
+
+BIN = Path(os.environ.get("ZCACHE_BIN", "zig-out/bin/zig-cache")).resolve()
+DAY = 86400
+
+
+def age(path, seconds):
+    t = time.time() - seconds
+    os.utime(path, (t, t))
+
+
+class Cli(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="zig cache ")
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.store = self.base / "managed" / "v1"
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith("ZCACHE_") and k != "ZIG_LOCAL_CACHE_DIR"}
+        self.env.update(ZCACHE_HOME=str(self.store.parent), NO_COLOR="1")
+        # A fast test double for CLI, registry and scheduling tests.
+        self.stub = self.base / "zig stub"
+        self.stub.write_text("""#!/bin/sh
+case "$1" in
+version) echo 0.17.1 ;;
+cache-cat) echo invalid ;;
+*) echo "$ZIG_LOCAL_CACHE_DIR"; exit "${STATUS:-0}" ;;
+esac
+""")
+        self.stub.chmod(0o700)
+
+    def cli(self, *args, cwd=None, real=False, status=0, **options):
+        env = self.env.copy()
+        if not real:
+            env["ZCACHE_ZIG"] = str(self.stub)
+        result = subprocess.run([BIN, *args], cwd=cwd or self.base, env={**env, **options},
+                                capture_output=True, text=True, timeout=180)
+        self.assertEqual(result.returncode, status, (args, result.stdout, result.stderr))
+        return result.stdout + result.stderr
+
+    def register(self, name):
+        cwd = self.base / name
+        cwd.mkdir(exist_ok=True)
+        path = Path(self.cli("build", cwd=cwd).strip())
+        self.assertEqual(path.parent.parent, self.store)
+        self.assertTrue(path.is_dir())
+        return path
+
+    def test_passthrough_and_exit_codes(self):
+        self.assertEqual(self.cli("zig", "version", real=True).strip(),
+                         subprocess.check_output(["zig", "version"], text=True).strip())
+        self.assertEqual(self.cli("test", "a.zig", "--cache-dir", "custom"), "\n")
+        self.assertEqual(self.cli("build", ZIG_LOCAL_CACHE_DIR="manual"), "manual\n")
+        self.assertIn("InvalidBudget", self.cli("build", status=1, ZCACHE_MAX_MIB="0"))
+        self.assertIn("InvalidGcArguments", self.cli("gc", "--all", status=1))
+        self.assertFalse(self.store.exists())
+        self.cli("build", STATUS="23", status=23)
+        self.assertFalse((self.store / ".last-gc").exists())
+
+    def test_project_identity_and_parallel_registration(self):
+        (self.base / "build.zig").touch()
+        child = self.base / "sub"
+        child.mkdir()
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            paths = list(pool.map(lambda _: self.cli("build", cwd=child), range(12)))
+        self.assertEqual(set(paths), {self.cli("build")})
+        (child / "build.zig").touch()
+        nested = self.cli("build", cwd=child)
+        self.assertNotEqual(nested, paths[0])
+        self.assertEqual(self.cli("build", "--build-file", "sub/build.zig"), nested)
+        self.assertIn(str(child), self.cli("stats"))
+
+    def test_preview_expiry_locks_and_recreate(self):
+        local = self.register("example")
+        (local / "payload").write_text("keep while locked")
+        age(local.parent, 8 * DAY)
+        self.assertIn("Would remove", self.cli("gc"))
+        self.assertTrue(local.exists())
+        fd = os.open(local.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            self.assertIn("skipped: 1", self.cli("gc", "--apply"))
+            self.assertTrue(local.exists())
+        finally:
+            os.close(fd)
+        self.cli("gc", "--apply")
+        self.assertFalse(local.exists())
+        self.assertEqual(self.register("example"), local)
+
+    def test_budget_and_hourly_collection(self):
+        oldest, newer, recent = [self.register(n) for n in ("old", "new", "recent")]
+        for cache in (oldest, newer, recent):
+            (cache / "data").write_bytes(b"x" * 450000)
+        age(oldest.parent, 7200)
+        age(newer.parent, 4000)
+        self.env["ZCACHE_MAX_MIB"] = "1"
+        self.register("recent")
+        self.assertTrue(oldest.exists(), "hourly sweep should be throttled")
+        age(self.store / ".last-gc", 3700)
+        self.register("recent")
+        self.assertFalse(oldest.exists())
+        self.assertTrue(newer.exists() and recent.exists())
+
+    def test_unowned_and_linked_data_survive_eviction(self):
+        external = self.base / "external"
+        external.mkdir()
+        sentinel = external / "important"
+        sentinel.touch()
+        linked = self.register("linked")
+        linked.rmdir()
+        linked.symlink_to(external)
+        unknown = self.register("unknown")
+        (unknown.parent / "owner").write_text("unrecognized")
+        valid = self.register("valid")
+        (valid / "link").symlink_to(external)
+        for p in (linked, unknown, valid):
+            age(p.parent, 8 * DAY)
+        self.cli("gc", "--apply")
+        self.assertTrue(linked.is_symlink() and sentinel.exists() and unknown.exists())
+        self.assertFalse(valid.exists())
+        self.cli("build", cwd=self.base / "linked", status=1)
+
+    def test_unknown_manifest_blocks_pruning(self):
+        local = self.register("project")
+        (local / "h").mkdir()
+        (local / "h" / ("a" * 32)).touch()
+        obj = local / "o" / ("b" * 32)
+        obj.mkdir(parents=True)
+        (obj / "app_zcu.o").write_bytes(b"a" * 1100000)
+        self.assertIn("Skipped object analysis", self.cli("gc", "--apply", ZCACHE_MAX_MIB="1"))
+        self.assertTrue(obj.exists())
+
+    def test_recursive_inspection_is_read_only(self):
+        for name in ("native", "packages/sub", "node_modules/vendor"):
+            cache = self.base / name / ".zig-cache"
+            cache.mkdir(parents=True)
+            (cache / "data").touch()
+        (self.base / "link").symlink_to(self.base / "native")
+        self.assertIn("2 caches", self.cli("inspect"))
+        self.assertFalse(self.store.exists())
+        self.assertTrue((self.base / "native/.zig-cache/data").exists())
+
+    def test_real_build_worktree_and_object_gc(self):
+        self.env.update(ZCACHE_MAX_MIB="1", ZCACHE_WORKTREES="1")
+        repo = self.base / "demo"
+        repo.mkdir()
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                            "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+                           cwd=repo, check=True, capture_output=True)
+        subprocess.run(["zig", "init"], cwd=repo, env=self.env, check=True, capture_output=True)
+        source = repo / "src/main.zig"
+        source.write_text('pub fn main() void { @import("std").debug.print("first", .{}); }\n')
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-qm", "create demo")
+        other = self.base / "second checkout"
+        git("worktree", "add", "--detach", str(other))
+        def build(cwd, expected):
+            result = self.cli("build", "--summary", "all", real=True, cwd=cwd)
+            output = subprocess.run([cwd / "zig-out/bin/demo"], capture_output=True, check=True)
+            self.assertEqual(output.stderr, expected)
+            return result
+        build(repo, b"first")
+        self.assertIn("cached", build(other, b"first"))
+        self.assertEqual(len(list(self.store.glob("*/local"))), 1)
+        (other / "src/main.zig").write_text(source.read_text().replace("first", "second"))
+        build(other, b"second")
+        preview = self.cli("gc", real=True)
+        self.assertIn("Would remove", preview)
+        self.assertEqual(self.cli("gc", real=True), preview)
+        self.cli("gc", "--apply", real=True)
+        self.assertNotIn("Would remove", self.cli("gc", real=True))
+        self.assertIn("cached", build(other, b"second"))
+        build(repo, b"first")
+        self.assertFalse((repo / ".zig-cache").exists())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

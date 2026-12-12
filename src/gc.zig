@@ -1,0 +1,183 @@
+//! A preview and an actual sweep use the same plan. Logical sizes exclude
+//! busy entries and metadata. Only unreferenced objects can be evicted in
+//! recently used projects, even when their working set exceeds the budget.
+const std = @import("std");
+const c = @import("common.zig");
+const store = @import("store.zig");
+const objects = @import("objects.zig");
+const Str = c.Str;
+const Dir = c.Dir;
+
+pub const Mode = enum { stats, preview, apply, automatic };
+const Entry = struct {
+    key: store.Key,
+    info: store.Info,
+    bytes: u64,
+    fn older(_: void, a: Entry, b: Entry) bool {
+        if (a.info.used.nanoseconds == b.info.used.nanoseconds) return std.mem.lessThan(u8, &a.key, &b.key);
+        return a.info.used.nanoseconds < b.info.used.nanoseconds;
+    }
+};
+
+const Sweep = struct {
+    app: c.App,
+    mode: Mode,
+    root: Dir,
+    now: i64,
+    limit: u64,
+    total: u64 = 0,
+    removed: u64 = 0,
+    busy: usize = 0,
+
+    fn inventory(self: *Sweep) ![]Entry {
+        const app = self.app;
+        var result: std.ArrayList(Entry) = .empty;
+        var iter = self.root.iterate();
+        while (try iter.next(app.io)) |entry| {
+            if (entry.kind != .directory or !c.isHash(entry.name)) continue;
+            const dir = try self.root.openDir(app.io, entry.name, c.open_options);
+            defer dir.close(app.io);
+            if (!try store.lockFile(dir).tryLock(app.io, .exclusive)) {
+                self.busy += 1;
+                continue;
+            }
+            const key = entry.name[0..32].*;
+            const info = store.verify(app, dir, key) catch continue;
+            const local = dir.openDir(app.io, "local", c.open_options) catch continue;
+            defer local.close(app.io);
+            const bytes = try app.size(local);
+            try result.append(app.alloc, .{ .key = key, .info = info, .bytes = bytes });
+            self.total += bytes;
+        }
+        std.mem.sort(Entry, result.items, {}, Entry.older);
+        return result.items;
+    }
+
+    // Entries may have been rebuilt after inventory. Recheck under lock and
+    // never let a stale plan act on a new generation.
+    fn reacquire(self: *Sweep, entry: Entry) !?Dir {
+        const io = self.app.io;
+        const dir = try self.root.openDir(io, &entry.key, c.open_options);
+        errdefer dir.close(io);
+        if (try store.lockFile(dir).tryLock(io, .exclusive)) {
+            const info = try store.verify(self.app, dir, entry.key);
+            if (info.used.nanoseconds == entry.info.used.nanoseconds) return dir;
+        }
+        dir.close(io);
+        return null;
+    }
+
+    fn remove(self: *Sweep, dir: Dir, name: Str, bytes: u64, label: Str) !void {
+        const dry = self.mode == .preview;
+        if (!dry) try dir.deleteTree(self.app.io, name);
+        self.total -|= bytes;
+        self.removed += bytes;
+        if (self.mode != .automatic) try self.app.print("{s} {d:.1} MiB  {s}  {s}\n", .{
+            if (dry) "Would remove" else "Removed", c.sizeMiB(bytes), label, name,
+        });
+    }
+
+    fn trim(self: *Sweep, entry: *Entry) !void {
+        const app = self.app;
+        const dir = try self.reacquire(entry.*) orelse return;
+        defer dir.close(app.io);
+        const local = try dir.openDir(app.io, "local", c.open_options);
+        defer local.close(app.io);
+        const o = local.openDir(app.io, "o", c.open_options) catch return;
+        defer o.close(app.io);
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        var scratch = app;
+        scratch.alloc = arena.allocator();
+        const list = objects.candidates(scratch, local, o) catch |err| {
+            if (self.mode != .automatic) try app.print("Skipped object analysis for {s} ({s})\n", .{ entry.info.label, @errorName(err) });
+            return;
+        };
+        for (list) |obj| {
+            if (self.total <= self.limit and self.now - obj.modified < c.day) break;
+            try self.remove(o, &obj.key, obj.bytes, entry.info.label);
+            entry.bytes -|= obj.bytes;
+        }
+    }
+
+    fn evict(self: *Sweep, entry: Entry) !void {
+        const dir = try self.reacquire(entry) orelse return;
+        defer dir.close(self.app.io);
+        const local = try dir.openDir(self.app.io, "local", c.open_options);
+        local.close(self.app.io);
+        try self.remove(dir, "local", entry.bytes, entry.info.label);
+    }
+
+    fn sweep(self: *Sweep, compiler: Str) !void {
+        const entries = try self.inventory();
+        if (self.mode == .stats) {
+            for (entries) |entry| {
+                const idle = @divTrunc(@max(0, self.now - entry.info.used.toSeconds()), c.hour);
+                try self.app.print("{d:>9.1} MiB  {d}h idle  Zig {s}  {s}\n", .{
+                    c.sizeMiB(entry.bytes), idle, entry.info.version, entry.info.label,
+                });
+            }
+        } else {
+            for (entries) |*entry| {
+                if (self.now - entry.info.used.toSeconds() >= 7 * c.day) {
+                    try self.evict(entry.*);
+                    entry.bytes = 0;
+                } else if (std.mem.startsWith(u8, compiler, "0.17.") and c.eq(entry.info.version, compiler)) {
+                    try self.trim(entry);
+                }
+            }
+            for (entries) |entry| {
+                if (self.total <= self.limit) break;
+                if (entry.bytes > 0 and self.now - entry.info.used.toSeconds() >= c.hour) try self.evict(entry);
+            }
+        }
+        if (self.mode == .automatic) return;
+        if (self.mode != .stats) try self.app.print("{s}: {d:.1} MiB. ", .{
+            if (self.mode == .preview) "Preview" else "Removed", c.sizeMiB(self.removed),
+        });
+        try self.app.print("{s}: {d:.1} MiB / {d} MiB. Busy projects skipped: {d}.\n", .{
+            if (self.mode == .preview) "After GC" else "Managed",
+            c.sizeMiB(self.total),
+            self.limit / c.mib,
+            self.busy,
+        });
+    }
+};
+
+pub fn run(app: c.App, mode: Mode, compiler: Str) !void {
+    const limit = try app.limit();
+    const root = Dir.cwd().openDir(app.io, app.root, c.open_options) catch |err| switch (err) {
+        error.FileNotFound => return app.print("No managed caches in {s}.\n", .{app.root}),
+        else => return err,
+    };
+    defer root.close(app.io);
+    if (!try store.lockFile(root).tryLock(app.io, .exclusive)) {
+        if (mode != .automatic) return error.CollectorBusy;
+        return;
+    }
+    const now = app.now();
+    const stamp = ".last-gc";
+    if (mode == .automatic) {
+        if (root.statFile(app.io, stamp, .{ .follow_symlinks = false })) |st| {
+            if (st.kind != .file or st.nlink != 1) return error.InvalidTimestampFile;
+            const age = now - st.mtime.toSeconds();
+            if (age >= 0 and age < c.hour) return;
+        } else |err| if (err != error.FileNotFound) return err;
+    }
+    var collector = Sweep{ .app = app, .mode = mode, .root = root, .now = now, .limit = limit };
+    try collector.sweep(compiler);
+    if (mode == .automatic) {
+        root.deleteFile(app.io, stamp) catch |err| if (err != error.FileNotFound) return err;
+        const file = try root.createFile(app.io, stamp, .{ .exclusive = true });
+        file.close(app.io);
+    }
+}
+
+test "LRU sorts oldest projects first with a stable tie breaker" {
+    const entry: Entry = .{ .key = @splat('a'), .bytes = 1, .info = .{ .version = "0.17.1", .used = .fromNanoseconds(10), .label = "a" } };
+    var other = entry;
+    other.key = @splat('b');
+    try std.testing.expect(Entry.older({}, entry, other));
+    other.info.used = .fromNanoseconds(1);
+    try std.testing.expect(Entry.older({}, other, entry));
+}

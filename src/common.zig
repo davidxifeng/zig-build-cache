@@ -1,0 +1,87 @@
+const std = @import("std");
+pub const Str = []const u8;
+pub const Dir = std.Io.Dir;
+pub const mib = 1024 * 1024;
+pub const hour = 3600;
+pub const day = 24 * hour;
+pub const open_options: Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
+
+pub fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+pub fn isHash(name: Str) bool {
+    if (name.len != 32) return false;
+    for (name) |c| switch (c) {
+        '0'...'9', 'a'...'f' => {},
+        else => return false,
+    };
+    return true;
+}
+
+pub fn sizeMiB(bytes: u64) f64 {
+    return @as(f64, @floatFromInt(bytes)) / mib;
+}
+
+pub const App = struct {
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    env: *std.process.Environ.Map,
+    out: *std.Io.Writer,
+    zig: Str,
+    root: Str,
+
+    pub fn join(self: App, parts: []const Str) !Str {
+        return std.fs.path.join(self.alloc, parts);
+    }
+
+    pub fn print(self: App, comptime format: Str, args: anytype) !void {
+        try self.out.print(format, args);
+    }
+
+    pub fn capture(self: App, argv: []const Str) !Str {
+        const result = try std.process.run(self.alloc, self.io, .{
+            .argv = argv,
+            .stdout_limit = .limited(mib),
+            .stderr_limit = .limited(mib),
+        });
+        if (result.term != .exited or result.term.exited != 0) return error.CommandFailed;
+        return std.mem.trimEnd(u8, result.stdout, "\r\n");
+    }
+
+    pub fn version(self: App) !Str {
+        const v = try self.capture(&.{ self.zig, "version" });
+        _ = std.SemanticVersion.parse(v) catch return error.InvalidZigVersion;
+        return v;
+    }
+
+    pub fn now(self: App) i64 {
+        return std.Io.Timestamp.now(self.io, .real).toSeconds();
+    }
+
+    pub fn limit(self: App) !u64 {
+        const n = std.fmt.parseUnsigned(u64, self.env.get("ZCACHE_MAX_MIB") orelse "2048", 10) catch return error.InvalidBudget;
+        if (n == 0 or n > std.math.maxInt(u64) / mib) return error.InvalidBudget;
+        return n * mib;
+    }
+
+    // Use logical bytes consistently, including in dry runs. Avoid calling du
+    // per object or dereferencing a symlink to a directory outside the cache.
+    pub fn size(self: App, dir: Dir) !u64 {
+        var walker = try dir.walk(self.alloc);
+        defer walker.deinit();
+        var total: u64 = 0;
+        while (try walker.next(self.io)) |entry| {
+            if (entry.kind != .file) continue;
+            const st = try entry.dir.statFile(self.io, entry.basename, .{ .follow_symlinks = false });
+            if (st.kind == .file) total += st.size;
+        }
+        return total;
+    }
+};
+
+test "cache keys are lowercase 128-bit hex" {
+    try std.testing.expect(isHash("0123456789abcdef0123456789abcdef"));
+    try std.testing.expect(!isHash("../3456789abcdef0123456789abcdef"));
+    try std.testing.expect(!isHash("123456789abcdef0123456789abcdef"));
+}
