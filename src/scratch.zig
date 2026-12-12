@@ -29,11 +29,6 @@ fn isObject(header: *const [64]u8) bool {
     };
 }
 
-fn same(a: File.Stat, b: File.Stat) bool {
-    return a.kind == b.kind and a.inode == b.inode and a.size == b.size and a.nlink == b.nlink and
-        a.ctime.nanoseconds == b.ctime.nanoseconds and a.mtime.nanoseconds == b.mtime.nanoseconds;
-}
-
 pub fn openTmp(app: c.App, cache: Dir) !?Dir {
     const tmp = cache.openDir(app.io, "tmp", c.open_options) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -83,8 +78,8 @@ pub const Item = struct {
     }
 
     pub fn check(self: Item, app: c.App, tmp: Dir) !void {
-        if (!same(self.dir_stat, try tmp.statFile(app.io, &self.key, .{ .follow_symlinks = false })) or
-            !same(self.stat, try self.dir.statFile(app.io, self.name, .{ .follow_symlinks = false })))
+        if (!c.sameStat(self.dir_stat, try tmp.statFile(app.io, &self.key, .{ .follow_symlinks = false })) or
+            !c.sameStat(self.stat, try self.dir.statFile(app.io, self.name, .{ .follow_symlinks = false })))
             return error.SourceChanged;
     }
 

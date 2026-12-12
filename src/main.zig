@@ -7,14 +7,15 @@ const history = @import("history.zig");
 const usage = @import("usage.zig");
 const trace = @import("trace.zig");
 const global = @import("global.zig");
+const zir_gc = @import("zir_gc.zig");
 const migration = @import("migrate.zig");
 const disk = @import("disk.zig");
 const gc = @import("gc.zig");
 const schedule = @import("schedule.zig");
 const Str = c.Str;
-const version = "0.8.0";
+const version = "0.9.0";
 const help =
-    \\zig-cache 0.8.0  |  Manage local Zig build caches
+    \\zig-cache 0.9.0  |  Manage local Zig build caches
     \\
     \\  zig-cache build [args...]        Build with a managed cache
     \\  zig-cache trace [step] [-D...]   Build and record generated outputs
@@ -26,6 +27,7 @@ const help =
     \\  zig-cache restore [dir] [--apply]  Return an adopted cache to its original project
     \\  zig-cache stats [--global]       Rank managed projects by size and share
     \\  zig-cache global                 Analyze Zig's global cache, read only
+    \\  zig-cache global gc [--days N] [--explain] [--apply]  Prune old global ZIR
     \\  zig-cache gc [--explain] [--apply]  Preview or apply eviction
     \\  zig-cache doctor                 Show compiler and cache configuration
     \\  zig-cache --version              Print wrapper version
@@ -142,6 +144,10 @@ fn command(app: c.App, args: []const Str) !u8 {
         }
         try gc.run(app, if (apply) .apply else .preview, try app.version(), explain);
     } else if (c.eq(args[0], "global")) {
+        if (args.len >= 2 and c.eq(args[1], "gc")) {
+            try zir_gc.run(app, args[2..]);
+            return 0;
+        }
         if (args.len != 1) return error.InvalidGlobalArguments;
         try global.report(app);
     } else if (c.eq(args[0], "stats")) {
@@ -162,7 +168,7 @@ fn command(app: c.App, args: []const Str) !u8 {
         });
         try app.print("Automatic GC: {s}\n", .{(try schedule.Policy.read(app)).description()});
         try disk.Space.measure(app, try disk.reserve(app)).report(app);
-        try app.print("Global cache (read only): {s}\n", .{try std.zig.resolveGlobalCacheDir(app.alloc, app.env)});
+        try app.print("Global cache (manual global gc only): {s}\n", .{try std.zig.resolveGlobalCacheDir(app.alloc, app.env)});
         if (app.env.get("ZIG_LOCAL_CACHE_DIR") != null) try app.print("ZIG_LOCAL_CACHE_DIR is set. Managed builds are bypassed.\n", .{});
     } else if (c.eq(args[0], "--version") and args.len == 1) {
         try app.print("zig-cache {s}\n", .{version});
@@ -195,7 +201,13 @@ pub fn main(init: std.process.Init) u8 {
             error.UnmanagedTrace => "trace requires a managed cache, unset ZIG_LOCAL_CACHE_DIR",
             error.UnsupportedTrace => "trace requires Zig " ++ @import("builtin").zig_version_string,
             error.InvalidReserve => "ZCACHE_MIN_FREE_MIB must be a nonnegative integer in MiB",
-            error.InvalidGlobalArguments => "global is read only and takes no arguments",
+            error.InvalidGlobalArguments => "global is read only, use global gc to preview ZIR cleanup",
+            error.InvalidGlobalGc => "use global gc [--days N] [--explain] [--apply] with positive days",
+            error.UnsupportedGlobalGc => "global gc requires Zig " ++ @import("builtin").zig_version_string,
+            error.InvalidGlobalLayout => "unrecognized global cache or manifest layout",
+            error.InvalidGlobalCachePath => "use a canonical absolute global cache path outside project and package directories",
+            error.GlobalCacheChanged => "global cache changed, stop writers and preview again",
+            error.GlobalCacheBusy => "global manifests in use, stop Zig processes and retry",
             error.InvalidBudget => "InvalidBudget: ZCACHE_MAX_MIB must be a positive integer",
             error.InvalidGcArguments => "InvalidGcArguments: use gc [--explain] [--apply]",
             error.InvalidGenerations => "ZCACHE_KEEP_GENERATIONS must be a positive integer",
@@ -220,6 +232,7 @@ test "explicit cache settings win but program arguments are opaque" {
 }
 
 test {
+    _ = zir_gc;
     _ = schedule;
     _ = disk;
     _ = @import("scratch.zig");

@@ -5,6 +5,7 @@ import hashlib
 import os
 import re
 import shutil
+import struct
 from pathlib import Path
 import subprocess
 import tempfile
@@ -598,6 +599,154 @@ exit "${STATUS:-0}"
         xdg = self.base / "xdg"
         self.assertIn(str(xdg / "zig"), self.cli("global", XDG_CACHE_HOME=str(xdg)))
         self.assertFalse(xdg.exists())
+
+    def global_fixture(self):
+        root = self.base / "global cache"
+        self.env["ZIG_GLOBAL_CACHE_DIR"] = str(root)
+        for sub in ["z", "h", "p", "o", "tmp", "b/" + "0" * 32]:
+            (root / sub).mkdir(parents=True)
+        (root / "b" / ("0" * 32) / "builtin.zig").write_text(
+            'pub const zig_version_string = "0.17.1";\n')
+        # Native 64-bit Zig 0.17.1 ZIR header, one extended struct_decl,
+        # a reserved string byte and the two reserved extra words.
+        header = struct.pack("=4I4Q", 1, 1, 9, 0, 42, 30, 100, 0)
+        data = header + struct.pack("=BIHHB9I", 253, 2, 0, 0, 0, *([0] * 9))
+        def put(name, payload=data):
+            path = root / name
+            path.write_bytes(payload)
+            age(path, 40 * DAY)
+            return path
+        return root, put, data
+
+    def test_global_gc_protects_references_links_and_opaque_files(self):
+        root, put, data = self.global_fixture()
+        candidate = put("z/" + "0" * 32)
+        recent = put("z/" + "1" * 32)
+        age(recent, 2 * DAY)
+        hard = put("z/" + "2" * 32)
+        os.link(hard, root / "p" / "shared")
+        for k in "345":
+            put("z/" + k * 32)
+        put("h/" + "a" * 32, b"\0/some/path/z/" + b"3" * 32 + b"\0")
+        put("h/" + "b" * 32 + ".txt", b"0 z/" + b"4" * 32 + b"\n")
+        put("h/" + "5" * 32, b"")
+        put("z/" + "6" * 32, data[:-1])
+        put("z/" + "7" * 32, data[:48] + b"\xfa" + data[49:])
+        put("z/" + "8" * 32, data[:49] + b"\xff" * 4 + data[53:])
+        put("z/" + "9" * 32, b"\xff" * 48)
+        put("z/" + "e" * 32, data[:-4] + b"\x01\0\0\0")
+        put("z/not-a-key")
+        put("z/" + "F" * 32)
+        for group in ("p", "o", "tmp", "b"):
+            put(group + "/" + "d" * 32)
+        (root / "z" / ("a" * 32)).symlink_to(root / "p" / ("d" * 32))
+        (root / "z" / ("b" * 32)).mkdir()
+        put("z/" + "b" * 32 + "/" + "c" * 32)
+        def snapshot():
+            return {p: (p.lstat().st_ino, p.lstat().st_mtime_ns, p.read_bytes())
+                    for p in root.rglob("*") if p.is_file()}
+        before = snapshot()
+        self.assertIn("Preview: 0 ZIR", self.cli("global", "gc", "--days", "50"))
+        self.assertIn("Preview: 2 ZIR", self.cli("global", "gc", "--days", "1"))
+        preview = self.cli("global", "gc", "--explain")
+        self.assertIn("3 referenced, 1 linked", preview)
+        self.assertIn("Would remove z/" + candidate.name, preview)
+        self.assertIn("Preview: 1 ZIR", preview)
+        self.assertEqual(before, snapshot())
+        self.cli("build", ZCACHE_AUTO_GC="always", ZCACHE_MAX_MIB="1")
+        self.cli("gc", "--apply")
+        self.assertEqual(before, snapshot())
+        self.assertIn("Removed: 1 ZIR", self.cli("global", "gc", "--apply"))
+        before.pop(candidate)
+        self.assertEqual(before, snapshot())
+        self.assertIn("Removed: 0 ZIR", self.cli("global", "gc", "--apply"))
+
+    def test_global_gc_legacy_root_needs_matching_version_and_layout(self):
+        root, put, _ = self.global_fixture()
+        header = struct.pack("=4I4Q", 2, 1, 10, 0, 42, 30, 100, 0)
+        def legacy(line=1, node=0, decls=1, flags=2):
+            instructions = struct.pack("=BBIHHQ", 253, 2, 2, 0, flags, 0)
+            extra = struct.pack("=10I", 0, 0, 1, 2, 3, 4, line, node, decls, 1)
+            return header + instructions + b"\0" + extra
+        old = put("z/" + "0" * 32, legacy())
+        put("z/" + "1" * 32, legacy(node=1))
+        put("z/" + "2" * 32, legacy(decls=2))
+        put("z/" + "3" * 32, legacy(flags=0))
+        put("z/" + "4" * 32, legacy(line=100))
+        self.assertIn("Removed: 0 ZIR", self.cli("global", "gc", "--apply"))
+        version = "0.17.0-dev.1818+7051f8e73"
+        b = root / "b" / ("1" * 32)
+        b.mkdir()
+        (b / "builtin.zig").write_text(f'pub const zig_version_string = "{version}";\n')
+        preview = self.cli("global", "gc", "--explain")
+        self.assertIn("Preview: 1 ZIR", preview)
+        self.assertIn(version, preview)
+        self.assertTrue(old.exists())
+        self.assertIn("Removed: 1 ZIR", self.cli("global", "gc", "--apply"))
+        self.assertFalse(old.exists())
+        self.assertEqual(4, len(list((root / "z").iterdir())))
+
+    def test_global_gc_locks_and_unverified_root(self):
+        root, put, _ = self.global_fixture()
+        target = put("z/" + "0" * 32)
+        manifest = put("h/" + "a" * 32)
+        with target.open("rb") as file:
+            fcntl.flock(file, fcntl.LOCK_SH)
+            self.assertIn("1 busy", self.cli("global", "gc", "--apply"))
+        with manifest.open("rb") as file:
+            fcntl.flock(file, fcntl.LOCK_SH)
+            self.assertIn("manifests in use", self.cli("global", "gc", "--apply", status=1))
+        link = root / "h" / ("b" * 32)
+        link.symlink_to(target)
+        self.cli("global", "gc", "--apply", status=1)
+        link.unlink()
+        alias = self.base / "alias"
+        alias.symlink_to(root)
+        self.cli("global", "gc", "--apply", status=1, ZIG_GLOBAL_CACHE_DIR=str(alias))
+        (root / "z").rename(root / "saved")
+        (root / "z").symlink_to(root / "saved")
+        self.cli("global", "gc", "--apply", status=1)
+        (root / "z").unlink()
+        (root / "saved").rename(root / "z")
+        self.stub.write_text("#!/bin/sh\necho 0.16.0\n")
+        self.assertIn("requires Zig", self.cli("global", "gc", "--apply", status=1))
+        next((root / "b").glob("*/builtin.zig")).write_text("other version")
+        self.cli("global", "gc", "--apply", real=True, status=1)
+        self.assertTrue(target.exists())
+
+    def test_global_gc_invalid_args_and_missing_cache(self):
+        root = self.base / "absent"
+        self.env["ZIG_GLOBAL_CACHE_DIR"] = str(root)
+        for args in [("--days",), ("--days", "0"), ("--days", "-1"), ("--days", "2.5"),
+                     ("--days", "1", "--days", "3"), ("--apply", "--apply"), ("--all",)]:
+            self.assertIn("use global gc", self.cli("global", "gc", *args, status=1))
+        self.assertIn("does not exist", self.cli("global", "gc", "--apply", real=True))
+        self.cli("global", "gc", "--apply", status=1, ZIG_GLOBAL_CACHE_DIR="relative")
+        self.assertFalse(root.exists() or self.store.exists())
+
+    def test_real_global_gc_and_regeneration(self):
+        root = self.base / "isolated-global"
+        self.env["ZIG_GLOBAL_CACHE_DIR"] = str(root)
+        (self.base / "main.zig").write_text('pub fn main() void { @import("std").debug.print("ok", .{}); }\n')
+        def build(local):
+            subprocess.run(["zig", "build-exe", "main.zig", "-O", "ReleaseSmall", "--cache-dir", local],
+                           cwd=self.base, env=self.env, check=True, timeout=180)
+            result = subprocess.run([self.base / "main"], capture_output=True, check=True)
+            self.assertEqual(result.stderr, b"ok")
+        build("first")
+        self.assertIn("Preview: 0 ZIR", self.cli("global", "gc", real=True))
+        for f in (root / "z").iterdir():
+            age(f, 40 * DAY)
+        preview = self.cli("global", "gc", "--explain", real=True)
+        keys = set(re.findall(r"Would remove z/(\w{32})", preview))
+        self.assertTrue(keys, preview[:600])
+        self.assertTrue(all((root / "z" / k).is_file() for k in keys))
+        applied = self.cli("global", "gc", "--apply", "--explain", real=True)
+        self.assertEqual(keys, set(re.findall(r"Removed z/(\w{32})", applied)))
+        self.assertFalse(any((root / "z" / k).exists() for k in keys))
+        self.assertIn("Preview: 0 ZIR", self.cli("global", "gc", real=True))
+        build("second")
+        self.assertTrue(any((root / "z" / k).is_file() for k in keys))
 
     def test_stats_rank_and_coverage(self):
         small, large = [self.register(n) for n in ("smaller", "larger")]

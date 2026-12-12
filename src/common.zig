@@ -19,6 +19,11 @@ pub fn isHash(name: Str) bool {
     return true;
 }
 
+pub fn sameStat(a: std.Io.File.Stat, b: std.Io.File.Stat) bool {
+    return a.kind == b.kind and a.inode == b.inode and a.size == b.size and a.nlink == b.nlink and
+        a.ctime.nanoseconds == b.ctime.nanoseconds and a.mtime.nanoseconds == b.mtime.nanoseconds;
+}
+
 pub fn sizeMiB(bytes: u64) f64 {
     return @as(f64, @floatFromInt(bytes)) / mib;
 }

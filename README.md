@@ -49,7 +49,7 @@ This defines a `zig` function in the current shell. Other terminals, editors and
 
 Use `command zig build` to bypass the function once or `unset -f zig` to remove the function you added. For future sessions, put the matching `eval` line in `~/.zshrc` or `~/.bashrc` after setting PATH. The tool leaves those files untouched. Keep the executable named `zig-cache` so that `zig` on PATH resolves to the compiler.
 
-**Existing caches stay in place by default.** Without adoption, your first managed build starts with a fresh local cache and can temporarily use more space. Neither inspection nor collection deletes a project's existing `.zig-cache`, Zig's global cache, package sources, or installed outputs. Tests using `std.testing.tmpDir` can still create an empty `.zig-cache/tmp`.
+**Existing caches stay in place by default.** Without adoption, your first managed build starts with a fresh local cache and can temporarily use more space. Inspection and managed GC leave the project's existing `.zig-cache`, Zig's global cache, package sources and installed outputs untouched. Tests using `std.testing.tmpDir` can still create an empty `.zig-cache/tmp`.
 
 ## Adopt an existing project cache
 
@@ -100,7 +100,22 @@ zig-cache global
 
 - `inspect` ranks existing `.zig-cache` directories by logical size and share. Overlapping roots count each canonical cache path once. If some manifests are empty, only references confirmed by readable manifests are reported. Remaining bytes are marked unknown. Managed GC additionally checks generation history for each task.
 - `stats` ranks registered caches and shows totals for projects used within 24 hours and those idle longer. Shares exclude busy caches. Worktrees sharing a cache count once. Different Zig versions have separate caches.
-- `global` inventories Zig's shared cache by directory, file count, logical bytes and bytes last modified at least 30 days ago. It follows Zig's environment lookup (`ZIG_GLOBAL_CACHE_DIR`, then `XDG_CACHE_HOME/zig`, then `~/.cache/zig` on macOS and Linux). It skips symlinks and leaves missing directories absent. Age cannot tell you which files Zig will need again. All groups, including package downloads in `p/`, stay outside GC. `stats --global` runs both reports separately.
+- `global` inventories Zig's shared cache by directory, file count, logical bytes and bytes last modified at least 30 days ago. It follows Zig's environment lookup (`ZIG_GLOBAL_CACHE_DIR`, then `XDG_CACHE_HOME/zig`, then `~/.cache/zig` on macOS and Linux). It skips symlinks and leaves missing directories absent. Age cannot tell you which files Zig will need again. The global cache stays outside managed budgets and automatic GC. `stats --global` runs both reports separately.
+
+### Manually prune global compiler IR
+
+```sh
+zig-cache global gc                      # preview candidates unchanged for at least 30 days
+zig-cache global gc --days 60 --explain  # inspect individual decisions with longer retention
+zig-cache global gc --days 60 --apply    # stop all Zig writers first, then recheck and delete
+```
+
+`global` and `stats --global` are read-only reports. Only the separate `global gc --apply` command removes global files. Managed `gc --apply` and `ZCACHE_AUTO_GC=always` leave them alone. Use this on a trusted, dedicated global cache. Stop all builds, ZLS and editor tasks sharing that cache first. Native tools can ignore advisory locks.
+
+- Only direct children of `z/` identified as Zig Intermediate Representation (ZIR) files are eligible. Package downloads in `p/`, shared outputs in `o/`, builtin modules in `b/`, manifests in `h/`, temporary files in `tmp/` and all other files stay in place. Old modification times can include active files. Zig can regenerate the IR on demand, which may slow the next compile.
+- `--days` takes a positive integer. The collector requires a canonical absolute cache path, skips symlinks and hard links, and checks the 32-character lowercase hex name, header, section sizes, root instruction and its payload. Unknown layouts are retained. It requires Zig 0.17.1 and a matching `b/` builtin module. If a `0.17.0-dev.1818+7051f8e73` builtin is also present, the collector recognizes that older root layout with an explicit declaration count. These markers cannot establish the provenance of individual files.
+- The collector checks binary and legacy text manifests for same-name keys and literal `z/<hash>` references as additional reasons to retain files. This cannot track every access. Busy manifests stop the operation. Busy IR files are skipped. Each deletion rechecks directory and file identities under an exclusive file lock. An error can leave a partially completed sweep.
+- `--explain` lists decisions for hash-named files meeting the age threshold. Preview and apply scan independently. Use the same directory and options for both. Logical bytes may differ from disk space freed.
 
 ### Reserve free disk space
 
