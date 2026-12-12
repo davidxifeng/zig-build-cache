@@ -145,10 +145,6 @@ const Scan = struct {
     }
 };
 
-fn less(_: void, a: Key, b: Key) bool {
-    return std.mem.lessThan(u8, &a, &b);
-}
-
 pub fn run(app: c.App, opts: global.Options) !void {
     const cache = try global.open(app) orelse return;
     const io = app.io;
@@ -183,7 +179,7 @@ pub fn run(app: c.App, opts: global.Options) !void {
     };
 
     // Enumerate first so that removals cannot disturb the directory cursor.
-    var keys: std.ArrayList(Key) = .empty;
+    var queue = global.Queue{ .target = opts.target };
     var counts = std.EnumArray(Decision, usize).initFill(0);
     var iter = z.iterate();
     while (try iter.next(io)) |entry| {
@@ -191,11 +187,10 @@ pub fn run(app: c.App, opts: global.Options) !void {
             counts.getPtr(.unknown).* += 1;
             continue;
         }
-        try keys.append(app.alloc, entry.name[0..32].*);
+        try queue.add(app, z, entry.name[0..32].*, null);
     }
-    std.mem.sort(Key, keys.items, {}, less);
     var bytes: u64 = 0;
-    for (keys.items) |key| {
+    while (queue.next(bytes)) |key| {
         const st = try z.statFile(io, &key, .{ .follow_symlinks = false });
         const decision = try scan.process(key, st);
         counts.getPtr(decision).* += 1;
@@ -214,6 +209,7 @@ pub fn run(app: c.App, opts: global.Options) !void {
     });
     if (counts.get(.legacy) > 0)
         try app.print("Includes {d} matching the " ++ global.legacy_version ++ " layout.\n", .{counts.get(.legacy)});
+    try queue.report(app, bytes);
     if (!opts.apply) try app.print("Stop all Zig builds and editors before using global gc --apply. Files can be regenerated.\n", .{});
 }
 

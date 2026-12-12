@@ -242,10 +242,6 @@ const Sweep = struct {
     }
 };
 
-fn less(_: void, a: Key, b: Key) bool {
-    return std.mem.lessThan(u8, &a, &b);
-}
-
 // If the hard limit leaves no room for the largest payload, fail before
 // touching even a one-file output. The collector runs single-threaded.
 fn checkHeadroom(io: std.Io, o: Dir) !void {
@@ -296,7 +292,7 @@ pub fn collect(app: c.App, opts: global.Options) !void {
         .cutoff = app.now() - @as(i64, opts.days) * c.day,
         .opts = opts,
     };
-    var keys: std.ArrayList(Key) = .empty;
+    var queue = global.Queue{ .target = opts.target };
     var counts = std.EnumArray(Outcome, usize).initFill(0);
     var iter = o.iterate();
     while (try iter.next(io)) |entry| {
@@ -304,10 +300,11 @@ pub fn collect(app: c.App, opts: global.Options) !void {
             counts.getPtr(.unknown).* += 1;
             continue;
         }
-        try keys.append(app.alloc, entry.name[0..32].*);
+        const key = entry.name[0..32].*;
+        const owner = graph.owners.get(key);
+        try queue.add(app, o, key, if (owner) |m| m.stat.mtime else null);
     }
-    std.mem.sort(Key, keys.items, {}, less);
-    for (keys.items) |key| {
+    while (queue.next(sweep.bytes)) |key| {
         const decision = try sweep.process(key);
         counts.getPtr(decision).* += 1;
         if (decision != .eligible and opts.explain)
@@ -319,5 +316,6 @@ pub fn collect(app: c.App, opts: global.Options) !void {
     try app.print("{s}: {d} paired directories, {d:.2} MiB ({d} bytes).\n", .{
         if (opts.apply) "Removed" else "Preview", counts.get(.eligible), c.sizeMiB(sweep.bytes), sweep.bytes,
     });
+    try queue.report(app, sweep.bytes);
     if (!opts.apply) try app.print("Stop all Zig processes before global gc --objects --apply. Zig may rebuild these outputs.\n", .{});
 }

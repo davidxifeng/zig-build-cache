@@ -687,6 +687,46 @@ exit "${STATUS:-0}"
         self.assertTrue(cache.is_dir())
         self.assertEqual(original, resource.getrlimit(resource.RLIMIT_NOFILE))
 
+    def test_global_gc_byte_target_stops_at_oldest_whole_object(self):
+        root, owner, marker, obj, put = self.paired_fixture()
+        old_key = "d88bc18ee20f635045e8f001524e9918"
+        old_owner = put("h/663108ed2a3cb4721b4763f73ca00727.txt",
+                        b"0\n1 2 3 c3b9f85cbff0a01dae7a33aa2affe98c 1 test.c\n")
+        (root / "o" / old_key).mkdir()
+        old = put(f"o/{old_key}/test.o", obj.read_bytes() + bytes(1024**2))
+        for path in [old_owner, old, old.parent]:
+            age(path, 50 * DAY)
+        args = ("global", "gc", "--objects", "--reclaim-mib", "1", "--explain")
+        preview = self.cli(*args)
+        self.assertIn("Target: 1 MiB reached", preview)
+        self.assertIn(f"Would remove o/{old_key}", preview)
+        self.assertIn("Left 1 entries unexamined", preview)
+        self.assertTrue(old.exists())
+        self.assertIn(f"Removed o/{old_key}", self.cli(*args, "--apply"))
+        self.assertFalse(old.exists())
+        self.assertEqual(old_owner.stat().st_size, 0)
+        self.assertTrue(obj.exists() and owner.stat().st_size > 0)
+        self.assertIn(f"Short by {1024**2 - obj.stat().st_size} bytes", self.cli(*args))
+        self.assertIn("Short by 1048576 bytes", self.cli(*args, "--days", "90"))
+
+    def test_global_gc_byte_target_skips_ineligible_zir(self):
+        root, put, data = self.global_fixture()
+        # Expand the string table to give each record slightly over 1 MiB.
+        large = data[:4] + struct.pack("=I", 1024**2 + 1) + data[8:58] + bytes(1024**2) + data[58:]
+        first, second, busy = [put("z/" + key * 32, large) for key in "210"]
+        age(busy, 60 * DAY)
+        age(first, 50 * DAY)
+        args = ("global", "gc", "--reclaim-mib", "1")
+        with busy.open("rb") as file:
+            fcntl.flock(file, fcntl.LOCK_SH)
+            self.assertIn("1 busy", self.cli(*args))
+            self.assertIn("Target: 1 MiB reached", self.cli(*args, "--apply"))
+        self.assertTrue(busy.exists() and second.exists())
+        self.assertFalse(first.exists())
+        for extra in [("0",), ("-2",), ("1.0",), ("1", "--reclaim-mib", "1"), ("18446744073709551615",), ()]:
+            self.cli("global", "gc", "--apply", "--reclaim-mib", *extra, status=1)
+        self.assertTrue(busy.exists() and second.exists())
+
     def test_object_gc_preserves_other_caches_and_manifest_identity(self):
         root, owner, marker, obj, put = self.paired_fixture()
         inode = owner.stat().st_ino

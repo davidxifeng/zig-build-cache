@@ -90,6 +90,7 @@ pub const Options = struct {
     apply: bool = false,
     explain: bool = false,
     days: u32 = 30,
+    target: ?u64 = null,
 
     pub fn parse(args: []const c.Str) !Options {
         var opts: Options = .{};
@@ -103,6 +104,12 @@ pub const Options = struct {
                 opts.apply = true;
             } else if (c.eq(arg, "--explain") and !opts.explain) {
                 opts.explain = true;
+            } else if (c.eq(arg, "--reclaim-mib") and opts.target == null and i + 1 < args.len) {
+                i += 1;
+                for (args[i]) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidGlobalGc;
+                const mib = std.fmt.parseUnsigned(u64, args[i], 10) catch return error.InvalidGlobalGc;
+                if (mib == 0) return error.InvalidGlobalGc;
+                opts.target = std.math.mul(u64, mib, c.mib) catch return error.InvalidGlobalGc;
             } else if (c.eq(arg, "--days") and !days_seen and i + 1 < args.len) {
                 i += 1;
                 days_seen = true;
@@ -114,6 +121,64 @@ pub const Options = struct {
         return opts;
     }
 };
+
+// Age orders a bounded sweep only. Eligibility is always checked under
+// the original locks, independently of the requested number of bytes.
+pub const Queue = struct {
+    items: std.ArrayList(Item) = .empty,
+    cursor: usize = 0,
+    target: ?u64,
+
+    const Item = struct {
+        key: manifest.Hash,
+        changed: i128,
+
+        fn older(_: void, lhs: Item, rhs: Item) bool {
+            if (lhs.changed != rhs.changed) return lhs.changed < rhs.changed;
+            return std.mem.lessThan(u8, &lhs.key, &rhs.key);
+        }
+    };
+
+    pub fn add(self: *Queue, app: c.App, dir: Dir, key: manifest.Hash, owner: ?std.Io.Timestamp) !void {
+        var changed: i128 = 0;
+        if (self.target != null) {
+            const st = try dir.statFile(app.io, &key, .{ .follow_symlinks = false });
+            changed = st.mtime.nanoseconds;
+            if (owner) |stamp| changed = @max(changed, stamp.nanoseconds);
+        }
+        try self.items.append(app.alloc, .{ .key = key, .changed = changed });
+    }
+
+    pub fn next(self: *Queue, removed: u64) ?manifest.Hash {
+        if (self.cursor == 0) std.mem.sort(Item, self.items.items, {}, Item.older);
+        if (self.cursor == self.items.items.len) return null;
+        if (self.target) |target| if (removed >= target) return null;
+        defer self.cursor += 1;
+        return self.items.items[self.cursor].key;
+    }
+
+    pub fn report(self: Queue, app: c.App, removed: u64) !void {
+        const target = self.target orelse return;
+        if (removed < target) {
+            try app.print("Target: {d} MiB. Short by {d} bytes. All protections retained.\n", .{ target / c.mib, target - removed });
+        } else {
+            try app.print("Target: {d} MiB reached. Left {d} entries unexamined.\n", .{ target / c.mib, self.items.items.len - self.cursor });
+        }
+    }
+};
+
+test "bounded collection processes oldest first, breaking ties by key" {
+    var q = Queue{ .target = 7 };
+    const a = std.testing.allocator;
+    defer q.items.deinit(a);
+    try q.items.append(a, .{ .key = @splat('a'), .changed = 25 });
+    try q.items.append(a, .{ .key = @splat('c'), .changed = 10 });
+    try q.items.append(a, .{ .key = @splat('b'), .changed = 10 });
+    try std.testing.expectEqual(@as(u8, 'b'), q.next(0).?[0]);
+    try std.testing.expectEqual(@as(u8, 'c'), q.next(6).?[0]);
+    try std.testing.expect(q.next(8) == null);
+    try std.testing.expectEqual(2, q.cursor);
+}
 
 pub fn detectLegacy(app: c.App, root: Dir) !bool {
     const b = try root.openDir(app.io, "b", c.open_options);

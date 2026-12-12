@@ -150,6 +150,16 @@ zig-cache global gc --days 60 --apply    # stop all Zig writers first, then rech
 - The collector checks binary and legacy text manifests for same-name keys and literal `z/<hash>` references as additional reasons to retain files. This cannot track every access. Busy manifests stop the operation. Busy IR files are skipped. Each deletion rechecks directory and file identities under an exclusive file lock. An error can leave a partially completed sweep.
 - `--explain` lists decisions for hash-named files meeting the age threshold. Preview and apply scan independently. Use the same directory and options for both. Logical bytes may differ from disk space freed.
 
+### Reclaim just enough space
+
+```sh
+zig-cache global gc --objects --reclaim-mib 32          # preview shared outputs
+zig-cache global gc --objects --reclaim-mib 32 --apply  # recheck and apply with the same target
+zig-cache global gc --reclaim-mib 32                    # separate preview for ZIR
+```
+
+`--reclaim-mib N` sets a positive integer target for one sweep. The age threshold and all protections still apply. ZIR files are ordered by modification time, oldest first. Shared outputs use the later of directory and manifest modification times. Hashes break ties. Processing stops once the target is met, so the last whole file or output directory may take the total over the target. The summary reports unexamined entries or a shortfall if the eligible bytes fall short. Each command has its own target. Omit this option to process all eligible entries in the selected category.
+
 ### Reserve free disk space
 
 ```sh

@@ -14,9 +14,9 @@ const disk = @import("disk.zig");
 const gc = @import("gc.zig");
 const schedule = @import("schedule.zig");
 const Str = c.Str;
-const version = "0.10.0";
+const version = "0.11.0";
 const help =
-    \\zig-cache 0.10.0  |  Manage local Zig build caches
+    \\zig-cache 0.11.0  |  Manage local Zig build caches
     \\
     \\  zig-cache build [args...]        Build with a managed cache
     \\  zig-cache trace [step] [-D...]   Build and record generated outputs
@@ -29,7 +29,7 @@ const help =
     \\  zig-cache stats [--global]       Rank managed projects by size and share
     \\  zig-cache global                 Analyze Zig's global cache, read only
     \\  zig-cache global objects [--explain]  Match global objects to manifests
-    \\  zig-cache global gc [--objects] [--days N] [--explain] [--apply]  Prune global ZIR or paired outputs
+    \\  zig-cache global gc [--objects] [--days N] [--reclaim-mib N] [--explain] [--apply]  Prune global ZIR or paired outputs
     \\  zig-cache gc [--explain] [--apply]  Preview or apply eviction
     \\  zig-cache doctor                 Show compiler and cache configuration
     \\  zig-cache --version              Print wrapper version
@@ -211,7 +211,7 @@ pub fn main(init: std.process.Init) u8 {
             error.InvalidGlobalArguments => "global is read only, use global gc to preview ZIR cleanup",
             error.InvalidGlobalManifest => "unrecognized global manifest, object analysis stopped",
             error.InvalidGlobalObjects => "use global objects [--explain]",
-            error.InvalidGlobalGc => "use global gc [--objects] [--days N] [--explain] [--apply] with positive days",
+            error.InvalidGlobalGc => "use global gc [--objects] [--days N] [--reclaim-mib N] [--explain] [--apply] with positive integer values",
             error.UnsupportedGlobalGc => "global gc requires Zig " ++ @import("builtin").zig_version_string,
             error.InvalidGlobalLayout => "unrecognized global cache or manifest layout",
             error.InvalidGlobalCachePath => "use a canonical absolute global cache path outside project and package directories",
