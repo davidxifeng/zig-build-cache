@@ -168,6 +168,9 @@ const Sweep = struct {
             } else try self.app.print("  Whole cache: {s}, least recently used\n", .{self.pressureReason()});
         }
         try self.remove(dir, "local", entry.bytes, entry.info.label);
+        if (self.mode != .preview) {
+            dir.deleteFile(self.app.io, store.origin) catch |err| if (err != error.FileNotFound) return err;
+        }
     }
 
     fn sweep(self: *Sweep, compiler: Str) !void {

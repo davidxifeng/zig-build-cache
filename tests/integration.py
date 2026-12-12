@@ -163,6 +163,144 @@ esac
         self.assertFalse(self.store.exists())
         self.assertTrue((self.base / "native/.zig-cache/data").exists())
 
+    def existing(self, name="old project"):
+        repo = self.base / name
+        repo.mkdir()
+        (repo / "build.zig").touch()
+        cache = repo / ".zig-cache"
+        (cache / "h").mkdir(parents=True)
+        (cache / "h" / ("a" * 32)).write_bytes(b"\0")
+        (cache / "tmp").mkdir()
+        obj = cache / "o" / ("a" * 32)
+        obj.mkdir(parents=True)
+        (obj / "file").write_bytes(b"artifact")
+        return repo, cache
+
+    def test_real_adopt_and_restore_preserve_warm_build(self):
+        repo = self.base / "warm"
+        repo.mkdir()
+        def zig(*args):
+            cmd = subprocess.run(["zig", *args], cwd=repo, env=self.env,
+                                 capture_output=True, check=True, text=True, timeout=180)
+            return cmd.stdout + cmd.stderr
+        zig("init")
+        zig("build")
+        cache = repo / ".zig-cache"
+        inode = cache.stat().st_ino
+        before = {p.relative_to(cache): p.stat().st_mtime_ns for p in cache.rglob("*")}
+        self.assertIn("Would move", self.cli("adopt", cwd=repo, real=True))
+        self.assertFalse(self.store.exists())
+        self.assertEqual(before, {p.relative_to(cache): p.stat().st_mtime_ns for p in cache.rglob("*")})
+        self.cli("adopt", str(repo), "--apply", real=True)
+        local = next(self.store.glob("*/local"))
+        self.assertFalse(cache.exists())
+        self.assertEqual(inode, local.stat().st_ino)
+        self.assertEqual(before, {p.relative_to(local): p.stat().st_mtime_ns for p in local.rglob("*")})
+        self.assertFalse((self.store / ".last-gc").exists())
+        self.assertIn(str(repo), self.cli("stats"))
+        warm = self.cli("build", "--summary", "all", cwd=repo, real=True)
+        self.assertRegex(warm, r"compile exe warm .*cached")
+        self.cli("trace", cwd=repo, real=True)
+        self.assertTrue((local / ".zig-cache-usage-v1").is_file())
+        self.assertTrue((local / ".zig-cache-history-v1").is_file())
+        self.assertIn("Would move", self.cli("restore", str(repo), real=True))
+        self.assertFalse(cache.exists())
+        self.cli("restore", "--apply", cwd=repo, real=True)
+        self.assertEqual(inode, cache.stat().st_ino)
+        self.assertFalse(list(cache.glob(".zig-cache-*")))
+        self.assertFalse(local.exists())
+        self.assertRegex(zig("build", "--summary", "all"), r"compile exe warm .*cached")
+        self.cli("adopt", "--apply", cwd=repo, real=True)
+        self.assertEqual(inode, local.stat().st_ino)
+
+    def test_migration_rejects_unsafe_inputs(self):
+        repo, cache = self.existing()
+        def reject(**env):
+            self.cli("adopt", "--apply", cwd=repo, status=1, **env)
+            self.assertTrue(cache.exists())
+            self.assertFalse(self.store.exists())
+        reject(ZIG_LOCAL_CACHE_DIR="custom")
+        reject(ZIG_GLOBAL_CACHE_DIR=str(cache))
+        reject(ZIG_GLOBAL_CACHE_DIR=str(self.store.parent))
+        alias = self.base / "alias"
+        alias.symlink_to(cache)
+        reject(ZCACHE_HOME=str(alias / "managed"))
+        reject(ZCACHE_HOME=str(cache / "managed"))
+        self.assertFalse((cache / "managed").exists())
+        for args in (("--apply", "--apply"), ("--force",), ("a", "b")):
+            self.cli("adopt", *args, status=1)
+        for path in (cache / "README", cache / "tmp/active", cache / ".zig-cache-history-v1"):
+            path.write_text("keep")
+            reject()
+            self.assertEqual(path.read_text(), "keep")
+            path.unlink()
+        artifact = next(cache.glob("o/*/file"))
+        link = artifact.parent / "linked"
+        link.symlink_to(repo / "build.zig")
+        reject()
+        link.unlink()
+        os.link(artifact, link)
+        reject()
+        link.unlink()
+        cache.rename(repo / "saved")
+        cache.symlink_to(repo / "saved")
+        reject()
+        cache.unlink()
+        (repo / "saved").rename(cache)
+        (cache / "h" / ("a" * 32)).write_bytes(b"bad")
+        reject()
+        self.assertEqual(artifact.read_bytes(), b"artifact")
+
+    def test_migration_locks_and_conflicts(self):
+        repo, cache = self.existing()
+        with next((cache / "h").iterdir()).open("rb") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            self.assertIn("busy", self.cli("adopt", "--apply", cwd=repo, status=1))
+        self.assertFalse(self.store.exists())
+        empty = cache / "h" / ("b" * 32)
+        empty.touch()
+        self.assertIn("empty manifest", self.cli("adopt", "--apply", cwd=repo))
+        local = next(self.store.glob("*/local"))
+        self.assertIn("IncompleteManifest", self.cli("gc", "--explain"))
+        self.assertTrue((local / "h" / empty.name).exists())
+        fd = os.open(local.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            self.assertIn("busy", self.cli("restore", "--apply", cwd=repo, status=1))
+        finally:
+            os.close(fd)
+        cache.mkdir()
+        (cache / "sentinel").touch()
+        for action in ("adopt", "restore"):
+            self.assertIn("destination exists", self.cli(action, "--apply", cwd=repo, status=1))
+        self.assertTrue((cache / "sentinel").exists())
+        self.assertTrue(local.exists())
+        (cache / "sentinel").unlink()
+        cache.rmdir()
+        receipt = local.parent / ".zig-cache-origin-v1"
+        receipt.write_bytes(b"corrupt")
+        self.cli("restore", "--apply", cwd=repo, status=1)
+        self.assertTrue(local.exists() and not cache.exists())
+
+    def test_adoption_identity_and_eviction(self):
+        repo, cache = self.existing("project")
+        (repo / ".gitignore").write_text(".zig-cache/\n")
+        other = self.checkout(repo)
+        self.env["ZCACHE_WORKTREES"] = "1"
+        self.cli("adopt", "--apply", cwd=repo)
+        local = next(self.store.glob("*/local"))
+        self.assertIn("no adopted cache", self.cli("restore", "--apply", cwd=other, status=1))
+        self.assertFalse((other / ".zig-cache").exists())
+        self.assertTrue(local.exists())
+        age(local.parent, 8 * DAY)
+        self.cli("gc", "--apply")
+        self.assertFalse(local.exists())
+        self.assertFalse((local.parent / ".zig-cache-origin-v1").exists())
+        self.assertFalse(cache.exists())
+        self.cli("build", cwd=repo)
+        self.assertTrue(local.exists())
+        self.assertIn("no adopted cache", self.cli("restore", "--apply", cwd=repo, status=1))
+
     def test_global_inventory_is_read_only_and_separate(self):
         root = self.base / 'global "cache"'
         env = {"ZIG_GLOBAL_CACHE_DIR": str(root)}

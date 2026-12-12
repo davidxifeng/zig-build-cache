@@ -6,7 +6,7 @@ const store = @import("store.zig");
 const manifest = @import("manifest.zig");
 const Hash = manifest.Hash;
 const Allocator = std.mem.Allocator;
-const filename = ".zig-cache-history-v1";
+pub const filename = ".zig-cache-history-v1";
 const index = @import("index.zig");
 
 const Version = struct {

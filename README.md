@@ -22,7 +22,7 @@ From a Zig project or a directory containing several repositories, start with a 
 zig-cache inspect .
 ```
 
-Then run your usual commands from the appropriate project.
+If the project has an existing cache, see [adoption](#adopt-an-existing-project-cache) before starting. Otherwise run your usual commands from the project.
 
 ```sh
 zig-cache build
@@ -34,7 +34,26 @@ zig-cache gc --apply    # run the policy now
 
 To keep typing `zig build` in an interactive Bash or Zsh session, use `alias zig='zig-cache zig'`. Undo it with `unalias zig`. Scripts and editors that invoke Zig directly are unaffected. Keep the executable named `zig-cache` so it can find the real `zig`.
 
-**Existing caches stay in place.** Your first managed build starts with a fresh local cache and can temporarily use more space. Neither inspection nor collection deletes a project's existing `.zig-cache`, Zig's global cache, package sources, or installed outputs. Tests using `std.testing.tmpDir` can still create an empty `.zig-cache/tmp`.
+**Existing caches stay in place by default.** Without adoption, your first managed build starts with a fresh local cache and can temporarily use more space. Neither inspection nor collection deletes a project's existing `.zig-cache`, Zig's global cache, package sources, or installed outputs. Tests using `std.testing.tmpDir` can still create an empty `.zig-cache/tmp`.
+
+## Adopt an existing project cache
+
+Run this **before the first managed build** in a project with a trusted, disposable `.zig-cache`. Stop Zig builds, watchers and editor tasks that write to it. Native tools can start new work outside the wrapper's locks.
+
+```sh
+zig-cache adopt                  # preview the move and size
+zig-cache adopt --apply
+zig-cache build --summary all    # check which steps Zig reuses
+zig-cache stats
+```
+
+You can also give one project directory, for example `zig-cache adopt ./native-zig`. It must contain a regular `build.zig`. Use the same Zig version that produced the cache. The wrapper checks its compiler version, the cache layout and binary manifests, but cannot establish which compiler produced every file.
+
+- The move uses a same-filesystem rename with no overwrite. It preserves the directory and its files without making a second copy. Zig decides what to reuse. Cross-filesystem moves and merges are unsupported. Both commands preview by default.
+- Adoption rejects links, unfamiliar layout, nonempty scratch directories, locked manifests and caches without a matching object. Empty manifests alongside valid ones produce a warning. They still block individual object pruning. Generation history starts after a successful managed build.
+- The adopted directory becomes subject to normal GC, including whole-cache eviction. Adoption itself never runs GC. Use `zig-cache build` or `zig-cache trace` going forward. No symlink is left behind. Native Zig, editor tools and tests can recreate a separate `.zig-cache`.
+- To return the **current contents** to the original checkout, preview with `zig-cache restore`, then use `zig-cache restore --apply`. Use the same compiler, cache home and worktree settings. Restore removes the wrapper's history and usage indexes. It cannot recover previously collected files. If a new `.zig-cache` exists, the move stops without replacing it.
+- When Git worktrees share a cache, both moves affect the shared entry. Only the checkout that adopted it can restore it. An evicted and recreated cache has no adoption record.
 
 ## Find the largest caches
 

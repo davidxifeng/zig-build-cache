@@ -98,24 +98,44 @@ fn initialize(app: c.App, root: Dir, key: Key, metadata: Str) !void {
     try file.link(app.io);
 }
 
+// A migration needs the same permanent lock anchor as builds and GC, but
+// must never create local/ or update last use while inspecting a destination.
+pub fn openEntry(app: c.App, metadata: Str, create: bool) !?Dir {
+    const key = keyFor(metadata);
+    if (create) _ = try Dir.cwd().createDirPathStatus(app.io, app.root, .fromMode(0o700));
+    const root = Dir.cwd().openDir(app.io, app.root, c.open_options) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer root.close(app.io);
+    if (create) {
+        if (root.access(app.io, try app.join(&.{ &key, "owner" }), .{})) |_| {} else |err| switch (err) {
+            error.FileNotFound => try initialize(app, root, key, metadata),
+            else => return err,
+        }
+    }
+    return root.openDir(app.io, &key, c.open_options) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+}
+
+pub const origin = ".zig-cache-origin-v1";
+
 pub fn acquire(app: c.App, metadata: Str) !Dir {
     const key = keyFor(metadata);
-    _ = try Dir.cwd().createDirPathStatus(app.io, app.root, .fromMode(0o700));
-    const root = try Dir.cwd().openDir(app.io, app.root, c.open_options);
-    defer root.close(app.io);
-    if (root.access(app.io, try app.join(&.{ &key, "owner" }), .{})) |_| {} else |err| switch (err) {
-        error.FileNotFound => try initialize(app, root, key, metadata),
-        else => return err,
-    }
-    const dir = try root.openDir(app.io, &key, c.open_options);
+    const dir = try openEntry(app, metadata, true) orelse return error.UnownedCache;
     errdefer dir.close(app.io);
     const lock = lockFile(dir);
     try lock.lock(app.io, .shared);
     _ = try verify(app, dir, key);
-    dir.createDir(app.io, "local", .fromMode(0o700)) catch |err| switch (err) {
+    if (dir.createDir(app.io, "local", .fromMode(0o700))) |_| {
+        // A newly created cache cannot inherit an evicted cache's origin.
+        dir.deleteFile(app.io, origin) catch |err| if (err != error.FileNotFound) return err;
+    } else |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
-    };
+    }
     const local = try dir.openDir(app.io, "local", c.open_options);
     local.close(app.io);
     try lock.setTimestampsNow(app.io);

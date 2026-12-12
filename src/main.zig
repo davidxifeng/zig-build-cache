@@ -7,17 +7,20 @@ const history = @import("history.zig");
 const usage = @import("usage.zig");
 const trace = @import("trace.zig");
 const global = @import("global.zig");
+const migration = @import("migrate.zig");
 const disk = @import("disk.zig");
 const gc = @import("gc.zig");
 const Str = c.Str;
-const version = "0.4.0";
+const version = "0.5.0";
 const help =
-    \\zig-cache 0.4.0  |  Manage local Zig build caches
+    \\zig-cache 0.5.0  |  Manage local Zig build caches
     \\
     \\  zig-cache build [args...]        Build with a managed cache
     \\  zig-cache trace [step] [-D...]   Build and record generated outputs
     \\  zig-cache zig <command> ...      Forward any Zig invocation (for aliases)
     \\  zig-cache inspect [paths...]     Find existing .zig-cache trees, read only
+    \\  zig-cache adopt [dir] [--apply]  Move an existing project cache into management
+    \\  zig-cache restore [dir] [--apply]  Return an adopted cache to its original project
     \\  zig-cache stats [--global]       Rank managed projects by size and share
     \\  zig-cache global                 Analyze Zig's global cache, read only
     \\  zig-cache gc [--explain] [--apply]  Preview or apply eviction
@@ -100,6 +103,8 @@ fn command(app: c.App, args: []const Str) !u8 {
         return invoke(app, args[1..], false);
     } else if (c.eq(args[0], "trace")) {
         return invoke(app, args, true);
+    } else if (c.eq(args[0], "adopt") or c.eq(args[0], "restore")) {
+        try migration.run(app, if (c.eq(args[0], "adopt")) .adopt else .restore, args[1..]);
     } else if (c.eq(args[0], "inspect")) {
         try objects.inspect(app, if (args.len == 1) &.{"."} else args[1..]);
     } else if (c.eq(args[0], "gc")) {
@@ -160,6 +165,20 @@ pub fn main(init: std.process.Init) u8 {
     var writer = std.Io.File.stdout().writerStreaming(init.io, &buf);
     const code = run(init, &writer.interface) catch |err| {
         const message = switch (err) {
+            error.InvalidMigrationArguments => "use adopt [dir] [--apply] or restore [dir] [--apply]",
+            error.ExpectedProject => "provide a project directory containing build.zig",
+            error.NoProjectCache => "project has no .zig-cache to adopt",
+            error.UnmanagedMigration => "unset ZIG_LOCAL_CACHE_DIR before moving a cache",
+            error.UnsupportedMigration => "cache migration requires Zig " ++ @import("builtin").zig_version_string,
+            error.DestinationExists, error.PathAlreadyExists => "destination exists, cannot merge or overwrite caches",
+            error.UnsafeCacheLayout => "unexpected files, links or directory layout in .zig-cache",
+            error.OverlappingCaches => "project, managed and global cache directories must be separate",
+            error.NonemptyScratch => "nonempty .zig-cache/tmp, check for active builds",
+            error.NotAdopted => "no adopted cache for this checkout, compiler and sharing mode",
+            error.CacheBusy, error.WouldBlock => "cache busy, stop builds before moving the cache",
+            error.SourceChanged => "cache changed during migration, stop builds and retry",
+            error.NoMatchingObjects => "no Zig objects matched the project manifests",
+            error.CrossDevice => "cache moves require the same filesystem",
             error.InvalidTraceArguments => "use trace [non-interactive step] [-D...], use build for run or other flags",
             error.UnmanagedTrace => "trace requires a managed cache, unset ZIG_LOCAL_CACHE_DIR",
             error.UnsupportedTrace => "trace requires Zig " ++ @import("builtin").zig_version_string,

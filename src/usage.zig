@@ -6,7 +6,7 @@ const store = @import("store.zig");
 const index = @import("index.zig");
 const trace = @import("trace.zig");
 const Hash = @import("manifest.zig").Hash;
-const filename = ".zig-cache-usage-v1";
+pub const filename = ".zig-cache-usage-v1";
 
 const Sample = struct {
     time: i64,

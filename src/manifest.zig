@@ -53,10 +53,10 @@ pub const Snapshot = struct {
     }
 
     pub fn read(app: c.App, cache: c.Dir) !Snapshot {
-        return scan(app, cache, null);
+        return scan(app, cache, null, null);
     }
 
-    // Only the read-only inspector may use a partial result. Do not expose
+    // Inspection and moves can use positive references only. Do not expose
     // the input/output map as a snapshot suitable for history or GC.
     pub const Inspection = struct {
         live: std.AutoHashMapUnmanaged(Hash, void),
@@ -65,11 +65,19 @@ pub const Snapshot = struct {
 
     pub fn inspect(app: c.App, cache: c.Dir) !Inspection {
         var empty: usize = 0;
-        const snapshot = try scan(app, cache, &empty);
+        const snapshot = try scan(app, cache, &empty, null);
         return .{ .live = snapshot.live, .empty = empty };
     }
 
-    fn scan(app: c.App, cache: c.Dir, empty: ?*usize) !Snapshot {
+    // Keep every manifest exclusively locked until the caller has finished
+    // moving the directory. A shared lock can indicate an active cache hit.
+    pub fn forMove(app: c.App, cache: c.Dir, locks: *std.ArrayList(std.Io.File)) !Inspection {
+        var empty: usize = 0;
+        const snapshot = try scan(app, cache, &empty, locks);
+        return .{ .live = snapshot.live, .empty = empty };
+    }
+
+    fn scan(app: c.App, cache: c.Dir, empty: ?*usize, locks: ?*std.ArrayList(std.Io.File)) !Snapshot {
         const h = try cache.openDir(app.io, "h", c.open_options);
         defer h.close(app.io);
         var snapshot: Snapshot = .{};
@@ -80,12 +88,14 @@ pub const Snapshot = struct {
             if (entry.kind != .file) return error.InvalidManifest;
             if (c.eq(entry.name, "timestamp")) continue;
             if (!c.isHash(entry.name)) return error.InvalidManifest;
+            if (locks) |held| try held.ensureUnusedCapacity(app.alloc, 1);
             const file = try h.openFile(app.io, entry.name, .{
                 .follow_symlinks = false,
-                .lock = .shared,
+                .lock = if (locks != null) .exclusive else .shared,
                 .lock_nonblocking = true,
             });
-            defer file.close(app.io);
+            if (locks) |held| held.appendAssumeCapacity(file);
+            defer if (locks == null) file.close(app.io);
             const st = try file.stat(app.io);
             if (st.kind != .file or st.size > 32 * c.mib) return error.InvalidManifest;
             if (st.size == 0) {
