@@ -149,8 +149,7 @@ fn less(_: void, a: Key, b: Key) bool {
     return std.mem.lessThan(u8, &a, &b);
 }
 
-pub fn run(app: c.App, args: []const c.Str) !void {
-    const opts = try global.Options.parse(args);
+pub fn run(app: c.App, opts: global.Options) !void {
     const cache = try global.open(app) orelse return;
     const io = app.io;
     const root = cache.root;

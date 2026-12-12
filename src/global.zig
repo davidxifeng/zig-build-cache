@@ -86,6 +86,7 @@ pub fn report(app: c.App) !void {
 pub const legacy_version = "0.17.0-dev.1818+7051f8e73";
 
 pub const Options = struct {
+    objects: bool = false,
     apply: bool = false,
     explain: bool = false,
     days: u32 = 30,
@@ -96,7 +97,9 @@ pub const Options = struct {
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
-            if (c.eq(arg, "--apply") and !opts.apply) {
+            if (c.eq(arg, "--objects") and !opts.objects) {
+                opts.objects = true;
+            } else if (c.eq(arg, "--apply") and !opts.apply) {
                 opts.apply = true;
             } else if (c.eq(arg, "--explain") and !opts.explain) {
                 opts.explain = true;

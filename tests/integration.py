@@ -644,6 +644,99 @@ exit "${STATUS:-0}"
         self.assertIn("unrecognized global manifest", self.cli("global", "objects", status=1))
         self.cli("global", "objects", "--apply", status=1)
 
+    def paired_fixture(self):
+        root, put, _ = self.global_fixture()
+        key = "5537e3d6c8be8b8c70e584ae1144eed3"
+        owner = put("h/56e09161519f86fc6d73c61ef29ce54d.txt",
+                    b"0\n0 1 2 82547a8dd7f3efb3f077622e34876868 1 input.c\n")
+        legacy = root / "b" / ("1" * 32)
+        legacy.mkdir()
+        marker = legacy / "builtin.zig"
+        marker.write_text('pub const zig_version_string = "0.17.0-dev.1818+7051f8e73";\n')
+        directory = root / "o" / key
+        directory.mkdir()
+        obj = put(f"o/{key}/input.o", b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x01" + bytes(64))
+        age(directory, 40 * DAY)
+        return root, owner, marker, obj, put
+
+    def test_object_gc_preserves_other_caches_and_manifest_identity(self):
+        root, owner, marker, obj, put = self.paired_fixture()
+        inode = owner.stat().st_ino
+        unrelated = root / "o" / ("f" * 32)
+        unrelated.mkdir()
+        put("o/" + unrelated.name + "/input.o", obj.read_bytes())
+        age(unrelated, 40 * DAY)
+        put("p/download")
+        put("z/" + "3" * 32)
+        args = ("global", "gc", "--objects")
+        self.assertIn("Preview: 0 paired", self.cli(*args, "--days", "60"))
+        self.cli(*args, "--objects", "--apply", status=1)
+        self.cli("global", "gc", "--apply")
+        self.assertTrue(obj.exists())
+        before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+        preview = self.cli(*args, "--explain")
+        self.assertIn(f"Would remove o/{obj.parent.name}", preview)
+        self.assertIn(f"would invalidate h/{owner.name}", preview)
+        self.assertEqual(before, {p: p.read_bytes() for p in root.rglob("*") if p.is_file()})
+        self.assertIn("Removed: 1 paired", self.cli(*args, "--apply"))
+        self.assertEqual(owner.stat().st_ino, inode)
+        self.assertFalse(obj.parent.exists())
+        before.pop(obj)
+        before[owner] = b""
+        self.assertEqual(before, {p: p.read_bytes() for p in root.rglob("*") if p.is_file()})
+        self.assertIn("Removed: 0 paired", self.cli(*args, "--apply"))
+
+    def test_object_gc_blocks_dependency_changes_and_locks(self):
+        root, owner, marker, obj, put = self.paired_fixture()
+        args = ("global", "gc", "--objects", "--apply")
+        data = owner.read_bytes()
+        def retained(reason):
+            self.assertIn(reason, self.cli(*args))
+            self.assertTrue(obj.is_file())
+            self.assertEqual(data, owner.read_bytes())
+        for path in [obj, owner, obj.parent]:
+            age(path, 1)
+            retained("1 recent")
+            age(path, 40 * DAY)
+        with obj.open("rb") as file:
+            fcntl.flock(file, fcntl.LOCK_SH)
+            retained("1 busy")
+        other = put("h/" + "a" * 32 + ".txt",
+                    f"0\n10 2 3 {'b'*32} 1 cache/o/{obj.parent.name}/input.o\n".encode())
+        retained("1 referenced")
+        with other.open("rb") as file:
+            fcntl.flock(file, fcntl.LOCK_SH)
+            self.assertIn("manifests in use", self.cli(*args, status=1))
+        other.write_text("unknown")
+        self.cli(*args, status=1)
+        self.assertEqual(data, owner.read_bytes())
+        other.unlink()
+        marker.unlink()
+        retained("1 unknown")
+
+    def test_object_gc_rejects_extra_files_and_links(self):
+        root, owner, marker, obj, put = self.paired_fixture()
+        args = ("global", "gc", "--objects", "--apply")
+        data = owner.read_bytes()
+        def check():
+            age(obj.parent, 40 * DAY)
+            self.assertIn("1 unknown", self.cli(*args))
+            self.assertEqual(data, owner.read_bytes())
+        extra = obj.parent / "other.o"
+        extra.write_bytes(obj.read_bytes())
+        age(extra, 40 * DAY)
+        check()
+        extra.unlink()
+        extra.symlink_to(marker)
+        check()
+        extra.unlink()
+        os.link(obj, root / "p" / "link")
+        check()
+        (root / "p" / "link").unlink()
+        obj.write_bytes(b"?" * 128)
+        age(obj, 40 * DAY)
+        check()
+
     def test_global_gc_protects_references_links_and_opaque_files(self):
         root, put, data = self.global_fixture()
         candidate = put("z/" + "0" * 32)
@@ -768,6 +861,22 @@ exit "${STATUS:-0}"
             detail = subprocess.check_output(["zig", "cache-cat", root / "h" / name],
                                              text=True, timeout=180)
             self.assertIn(f'.discovered_hash = "{key}"', detail)
+        for area in ["o", "h"]:
+            for path in (root / area).rglob("*"):
+                age(path, 40 * DAY)
+        args = ("global", "gc", "--objects", "--explain")
+        preview = self.cli(*args, real=True)
+        planned = re.findall(r"Would remove o/(\w{32}) +\d+ bytes +would invalidate h/(\w{32})", preview)
+        self.assertTrue(planned, preview)
+        applied = self.cli(*args, "--apply", real=True)
+        self.assertEqual(planned, re.findall(r"Removed o/(\w{32}) +\d+ bytes +invalidated h/(\w{32})", applied))
+        for key, name in planned:
+            self.assertFalse((root / "o" / key).exists())
+            self.assertEqual((root / "h" / name).read_bytes(), b"")
+        build("first")
+        build("other-project")
+        self.assertTrue(any((root / "o" / key).exists() and (root / "h" / name).stat().st_size
+                            for key, name in planned))
         self.assertIn("Preview: 0 ZIR", self.cli("global", "gc", real=True))
         for f in (root / "z").iterdir():
             age(f, 40 * DAY)

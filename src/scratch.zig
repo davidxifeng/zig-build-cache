@@ -17,7 +17,7 @@ pub fn isKey(name: c.Str) bool {
     return true;
 }
 
-fn isObject(header: *const [64]u8) bool {
+pub fn isObject(header: *const [64]u8) bool {
     // Little-endian Mach-O 64 MH_OBJECT or ELF 32/64 ET_REL.
     if (c.eq(header[0..4], "\xcf\xfa\xed\xfe"))
         return std.mem.readInt(u32, header[12..16], .little) == 1;

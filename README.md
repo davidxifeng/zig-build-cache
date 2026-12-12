@@ -120,6 +120,21 @@ Both commands are read-only. They recompute output keys from manifest names and 
 
 Empty manifests protect their input keys. An unreadable nonempty manifest stops analysis. Matches cannot prove inactivity or account for external consumers.
 
+### Manually reclaim global build outputs
+
+```sh
+zig-cache global gc --objects            # preview outputs unchanged for 30 days
+zig-cache global gc --objects --explain  # show matching manifests and retention decisions
+zig-cache global gc --objects --apply    # after stopping all Zig writers
+```
+
+`--objects` selects `o/` alone. Use only a trusted, dedicated global cache. **Stop all builds, ZLS and editor tasks sharing it before applying.** Native tools can bypass advisory locks. The next build may need to regenerate outputs such as compiler runtime libraries.
+
+- A single complete manifest must own the output, with no observed path reference or matching input key in the global manifests. The manifest, directory and every file must satisfy the same `--days N` modification age. Modification times cannot tell when a build last used an output. Other projects may still need it.
+- This requires Zig 0.17.1 and a matching builtin module. Reclaiming outputs from legacy text records also requires a `0.17.0-dev.1818+7051f8e73` builtin. Eligible directories contain a recognized object or static archive, or an executable, static archive or WebAssembly module paired with a matching `*_zcu.o`. Links, nested directories and extra files are retained.
+- The collector locks all manifests exclusively before processing outputs. Busy or malformed manifests and insufficient file descriptors stop the operation. Busy individual outputs are skipped. Apply truncates the matching manifest in place and syncs it to disk to force a cache miss before removing the verified files and empty directory. An interruption can leave a partially completed sweep.
+- The summary counts logical output bytes only. Downloads, unrelated manifests and unmatched directories stay intact. Ordinary `gc` and automatic sweeps always exclude the global cache.
+
 ### Manually prune global compiler IR
 
 ```sh
@@ -130,7 +145,7 @@ zig-cache global gc --days 60 --apply    # stop all Zig writers first, then rech
 
 `global` and `stats --global` are read-only reports. Only the separate `global gc --apply` command removes global files. Managed `gc --apply` and `ZCACHE_AUTO_GC=always` leave them alone. Use this on a trusted, dedicated global cache. Stop all builds, ZLS and editor tasks sharing that cache first. Native tools can ignore advisory locks.
 
-- Only direct children of `z/` identified as Zig Intermediate Representation (ZIR) files are eligible. Package downloads in `p/`, shared outputs in `o/`, builtin modules in `b/`, manifests in `h/`, temporary files in `tmp/` and all other files stay in place. Old modification times can include active files. Zig can regenerate the IR on demand, which may slow the next compile.
+- Without `--objects`, only direct children of `z/` identified as Zig Intermediate Representation (ZIR) files are eligible. Package downloads in `p/`, shared outputs in `o/`, builtin modules in `b/`, manifests in `h/`, temporary files in `tmp/` and all other files stay in place. Old modification times can include active files. Zig can regenerate the IR on demand, which may slow the next compile.
 - `--days` takes a positive integer. The collector requires a canonical absolute cache path, skips symlinks and hard links, and checks the 32-character lowercase hex name, header, section sizes, root instruction and its payload. Unknown layouts are retained. It requires Zig 0.17.1 and a matching `b/` builtin module. If a `0.17.0-dev.1818+7051f8e73` builtin is also present, the collector recognizes that older root layout with an explicit declaration count. These markers cannot establish the provenance of individual files.
 - The collector checks binary and legacy text manifests for same-name keys and literal `z/<hash>` references as additional reasons to retain files. This cannot track every access. Busy manifests stop the operation. Busy IR files are skipped. Each deletion rechecks directory and file identities under an exclusive file lock. An error can leave a partially completed sweep.
 - `--explain` lists decisions for hash-named files meeting the age threshold. Preview and apply scan independently. Use the same directory and options for both. Logical bytes may differ from disk space freed.

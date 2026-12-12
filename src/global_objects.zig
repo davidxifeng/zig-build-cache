@@ -4,6 +4,8 @@ const std = @import("std");
 const c = @import("common.zig");
 const global = @import("global.zig");
 const manifest = @import("manifest.zig");
+const store = @import("store.zig");
+const Payload = @import("global_payload.zig").Payload;
 const Cache = std.Build.Cache;
 const Key = manifest.Hash;
 const Dir = c.Dir;
@@ -44,6 +46,7 @@ fn textOutput(deps: *manifest.Snapshot, a: std.mem.Allocator, input: Key, bytes:
 const Owner = struct {
     name: c.Str,
     stat: File.Stat,
+    locked: ?File,
     shared: bool = false,
 };
 
@@ -54,7 +57,7 @@ const Graph = struct {
     text: usize = 0,
     empty: usize = 0,
 
-    fn read(self: *Graph, app: c.App, h: Dir) !void {
+    fn read(self: *Graph, app: c.App, h: Dir, locks: ?*manifest.Locks, apply: bool) !void {
         var iter = h.iterate();
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(app.alloc);
@@ -67,10 +70,16 @@ const Graph = struct {
             try self.deps.live.put(app.alloc, input, {});
             const file = try h.openFile(app.io, entry.name, .{
                 .follow_symlinks = false,
-                .lock = .shared,
+                .mode = if (apply) .read_write else .read_only,
+                .lock = if (locks != null) .exclusive else .shared,
                 .lock_nonblocking = true,
             });
-            defer file.close(app.io);
+            var retained = false;
+            defer if (!retained) file.close(app.io);
+            if (locks) |held| {
+                try held.files.append(app.alloc, file);
+                retained = true;
+            }
             const st = try file.stat(app.io);
             if (st.kind != .file or st.nlink != 1 or st.size > 32 * c.mib) return error.InvalidGlobalLayout;
             if (st.size == 0) {
@@ -88,7 +97,7 @@ const Graph = struct {
             const slot = try self.owners.getOrPut(app.alloc, output);
             if (slot.found_existing) {
                 slot.value_ptr.shared = true;
-            } else slot.value_ptr.* = .{ .name = try app.alloc.dupe(u8, entry.name), .stat = st };
+            } else slot.value_ptr.* = .{ .name = try app.alloc.dupe(u8, entry.name), .stat = st, .locked = if (retained) file else null };
         }
     }
 };
@@ -121,7 +130,7 @@ pub fn run(app: c.App, args: []const c.Str) !void {
     const h = try cache.root.openDir(io, "h", c.open_options);
     defer h.close(io);
     var graph: Graph = .{};
-    graph.read(app, h) catch |err| switch (err) {
+    graph.read(app, h, null, false) catch |err| switch (err) {
         error.WouldBlock => return error.GlobalCacheBusy,
         else => return err,
     };
@@ -172,4 +181,126 @@ test "legacy digest agrees with a Zig-generated output key" {
     var deps: manifest.Snapshot = .{};
     const out = try textOutput(&deps, std.testing.allocator, "56e09161519f86fc6d73c61ef29ce54d".*, "0\n0 1 2 82547a8dd7f3efb3f077622e34876868 1 input.c\n");
     try std.testing.expectEqualStrings("5537e3d6c8be8b8c70e584ae1144eed3", &out);
+}
+
+const Outcome = enum { recent, referenced, unmatched, shared, busy, unknown, eligible };
+
+const Sweep = struct {
+    app: c.App,
+    cache: global.Cache,
+    o: Dir,
+    h: Dir,
+    h_stat: File.Stat,
+    graph: Graph,
+    legacy: bool,
+    cutoff: i64,
+    opts: global.Options,
+    bytes: u64 = 0,
+
+    fn verify(self: *const Sweep, owner: Owner) !void {
+        const io = self.app.io;
+        const opt = Dir.StatFileOptions{ .follow_symlinks = false };
+        const root = try Dir.cwd().statFile(io, self.cache.path, opt);
+        const o = try self.cache.root.statFile(io, "o", opt);
+        if (root.kind != .directory or root.inode != (try self.cache.root.stat(io)).inode or
+            o.kind != .directory or o.inode != (try self.o.stat(io)).inode or
+            !c.sameStat(self.h_stat, try self.cache.root.statFile(io, "h", opt)) or
+            !c.sameStat(owner.stat, try self.h.statFile(io, owner.name, opt))) return error.GlobalCacheChanged;
+    }
+
+    fn process(self: *Sweep, key: Key) !Outcome {
+        if (self.graph.deps.live.contains(key)) return .referenced;
+        const owner = self.graph.owners.get(key) orelse return .unmatched;
+        if (owner.shared) return .shared;
+        if (owner.stat.mtime.toSeconds() > self.cutoff) return .recent;
+        if (owner.name.len > 32 and !self.legacy) return .unknown;
+        const io = self.app.io;
+        const payload = Payload.open(self.app, self.o, key, self.cutoff) catch |err| switch (err) {
+            error.WouldBlock => return .busy,
+            error.RecentObject => return .recent,
+            error.UnknownOutput => return .unknown,
+            else => return err,
+        };
+        defer payload.close(io);
+        try self.verify(owner);
+        try payload.check(io, self.o);
+        if (self.opts.apply) {
+            // A zero-byte record is a miss in both formats. Preserve the
+            // lock inode and persist this miss before unlinking any output.
+            const file = owner.locked.?;
+            try file.setLength(io, 0);
+            try file.sync(io);
+            try payload.remove(io, self.o);
+        }
+        self.bytes += payload.bytes;
+        if (self.opts.explain) try self.app.print("{s} o/{s}  {d} bytes  {s} h/{s}\n", .{
+            if (self.opts.apply) "Removed" else "Would remove",         &key,       payload.bytes,
+            if (self.opts.apply) "invalidated" else "would invalidate", owner.name,
+        });
+        return .eligible;
+    }
+};
+
+fn less(_: void, a: Key, b: Key) bool {
+    return std.mem.lessThan(u8, &a, &b);
+}
+
+pub fn collect(app: c.App, opts: global.Options) !void {
+    const cache = try global.open(app) orelse return;
+    const io = app.io;
+    defer cache.root.close(io);
+    try app.print("Global objects: {s}\nMinimum age: {d} days. Eligible output directories and their manifest contents only.\n", .{ cache.path, opts.days });
+    const o = cache.root.openDir(io, "o", c.open_options) catch |err| switch (err) {
+        error.FileNotFound => return app.print("No global objects.\n", .{}),
+        else => return err,
+    };
+    defer o.close(io);
+    if (!try store.lockFile(o).tryLock(io, .exclusive)) return error.CollectorBusy;
+    const legacy = try global.detectLegacy(app, cache.root);
+    const h = try cache.root.openDir(io, "h", c.open_options);
+    defer h.close(io);
+    const h_stat = try h.stat(io);
+    var locks: manifest.Locks = .{};
+    defer locks.release(app);
+    var graph: Graph = .{};
+    graph.read(app, h, &locks, opts.apply) catch |err| switch (err) {
+        error.WouldBlock => return error.GlobalCacheBusy,
+        error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => return error.GlobalLockLimit,
+        else => return err,
+    };
+    var sweep = Sweep{
+        .app = app,
+        .cache = cache,
+        .o = o,
+        .h = h,
+        .h_stat = h_stat,
+        .graph = graph,
+        .legacy = legacy,
+        .cutoff = app.now() - @as(i64, opts.days) * c.day,
+        .opts = opts,
+    };
+    var keys: std.ArrayList(Key) = .empty;
+    var counts = std.EnumArray(Outcome, usize).initFill(0);
+    var iter = o.iterate();
+    while (try iter.next(io)) |entry| {
+        if (entry.kind != .directory or !c.isHash(entry.name)) {
+            counts.getPtr(.unknown).* += 1;
+            continue;
+        }
+        try keys.append(app.alloc, entry.name[0..32].*);
+    }
+    std.mem.sort(Key, keys.items, {}, less);
+    for (keys.items) |key| {
+        const decision = try sweep.process(key);
+        counts.getPtr(decision).* += 1;
+        if (decision != .eligible and opts.explain)
+            try app.print("Keep o/{s}  {s}\n", .{ &key, @tagName(decision) });
+    }
+    try app.print("Kept: {d} recent, {d} referenced, {d} unmatched, {d} shared, {d} busy, {d} unknown.\n", .{
+        counts.get(.recent), counts.get(.referenced), counts.get(.unmatched), counts.get(.shared), counts.get(.busy), counts.get(.unknown),
+    });
+    try app.print("{s}: {d} paired directories, {d:.2} MiB ({d} bytes).\n", .{
+        if (opts.apply) "Removed" else "Preview", counts.get(.eligible), c.sizeMiB(sweep.bytes), sweep.bytes,
+    });
+    if (!opts.apply) try app.print("Stop all Zig processes before global gc --objects --apply. Zig may rebuild these outputs.\n", .{});
 }
