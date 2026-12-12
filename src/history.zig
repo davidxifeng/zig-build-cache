@@ -22,7 +22,10 @@ pub const Proof = struct {
     generation: usize,
     replaced: i64,
 };
-pub const Proofs = std.AutoHashMapUnmanaged(Hash, Proof);
+pub const Proofs = struct {
+    replaced: std.AutoHashMapUnmanaged(Hash, Proof) = .empty,
+    protected: std.AutoHashMapUnmanaged(Hash, Hash) = .empty,
+};
 
 fn decode(a: Allocator, bytes: c.Str) !Tasks {
     var tasks: Tasks = .empty;
@@ -93,10 +96,14 @@ pub fn record(app: c.App, lease: c.Dir) !void {
     defer local.close(app.io);
     const o = try local.openDir(app.io, "o", c.open_options);
     defer o.close(app.io);
-    var snapshot = try manifest.Snapshot.read(app, local);
+    var locks: manifest.Locks = .{};
+    defer locks.release(app);
+    var snapshot = try manifest.Snapshot.read(app, local, &locks);
     var tasks = try load(app, local);
     var changed = false;
     const now = app.now();
+    // Only finalized tasks can advance. Preserve every row for unfinished
+    // inputs until Zig writes a valid replacement.
     var iter = snapshot.outputs.iterator();
     while (iter.next()) |mapping| {
         const output = mapping.value_ptr.*;
@@ -122,15 +129,26 @@ pub fn record(app: c.App, lease: c.Dir) !void {
 
 pub fn proofs(app: c.App, local: c.Dir, o: c.Dir, snapshot: *const manifest.Snapshot) !Proofs {
     var tasks = try load(app, local);
-    var result: Proofs = .empty;
+    var result: Proofs = .{};
+    // Some steps use the input key directly. An unfinished task may also
+    // share any historical output with a task that has a valid replacement.
+    // Keep these vetoes separate from proofs so iteration order is irrelevant.
+    var unfinished = snapshot.unfinished.keyIterator();
+    while (unfinished.next()) |input| {
+        try result.protected.put(app.alloc, input.*, input.*);
+        if (tasks.get(input.*)) |versions| {
+            for (versions.items) |v| try result.protected.put(app.alloc, v.output, input.*);
+        }
+    }
     var iter = tasks.iterator();
     while (iter.next()) |task| {
         const input = task.key_ptr.*;
         const versions = task.value_ptr.items;
+        if (snapshot.unfinished.contains(input)) continue;
         const current = snapshot.outputs.get(input) orelse return error.MissingManifest;
         if (!c.eq(&versions[0].output, &current) or !try exists(app, o, current)) return error.HistoryOutOfDate;
         for (versions[1..], 2..) |v, rank| {
-            const proof = try result.getOrPut(app.alloc, v.output);
+            const proof = try result.replaced.getOrPut(app.alloc, v.output);
             // Shared outputs get the strongest retention of all their users.
             if (!proof.found_existing) {
                 proof.value_ptr.* = .{ .input = input, .generation = rank, .replaced = v.replaced };

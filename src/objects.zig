@@ -44,9 +44,14 @@ pub const Plan = struct {
     tracked: u64,
 };
 
-pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage, explain: bool) !Plan {
+pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage, locks: *manifest.Locks, explain: bool) !Plan {
     var tracked: u64 = 0;
-    const snapshot = try manifest.Snapshot.read(app, cache);
+    const snapshot = try manifest.Snapshot.read(app, cache, locks);
+    if (explain and snapshot.unfinished.count() > 0) {
+        try app.print("  Manifests: {d} complete, {d} empty. Protecting unfinished tasks.\n", .{
+            snapshot.outputs.count(), snapshot.unfinished.count(),
+        });
+    }
     const proofs = try history.proofs(app, cache, objects, &snapshot);
     const keep = try app.generations();
     var result: std.ArrayList(Object) = .empty;
@@ -68,7 +73,11 @@ pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage,
             if (explain) try app.print("  Keep {s}  referenced by a manifest\n", .{&key});
             continue;
         }
-        const proof = proofs.get(key) orelse {
+        if (proofs.protected.get(key)) |input| {
+            if (explain) try app.print("  Keep {s}  empty manifest for {s}\n", .{ &key, &input });
+            continue;
+        }
+        const proof = proofs.replaced.get(key) orelse {
             if (explain) try app.print("  Keep {s}  no recorded replacement\n", .{&key});
             continue;
         };

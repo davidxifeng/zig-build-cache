@@ -126,7 +126,9 @@ const Sweep = struct {
             return;
         };
         if (self.explain) try traces.summary().report(app);
-        var plan = objects.candidates(scratch, local, o, &traces, self.explain) catch |err| {
+        var locks: manifest.Locks = .{};
+        defer locks.release(scratch);
+        var plan = objects.candidates(scratch, local, o, &traces, &locks, self.explain) catch |err| {
             if (self.mode != .automatic) try app.print("Skipped object analysis for {s} ({s})\n", .{ entry.info.label, @errorName(err) });
             return;
         };

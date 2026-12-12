@@ -50,7 +50,7 @@ zig-cache stats
 You can also give one project directory, for example `zig-cache adopt ./native-zig`. It must contain a regular `build.zig`. Use the same Zig version that produced the cache. The wrapper checks its compiler version, the cache layout and binary manifests, but cannot establish which compiler produced every file.
 
 - The move uses a same-filesystem rename with no overwrite. It preserves the directory and its files without making a second copy. Zig decides what to reuse. Cross-filesystem moves and merges are unsupported. Both commands preview by default.
-- Adoption rejects links, unfamiliar layout, nonempty scratch directories, locked manifests and caches without a matching object. Empty manifests alongside valid ones produce a warning. They still block individual object pruning. Generation history starts after a successful managed build.
+- Adoption rejects links, unfamiliar layout, nonempty scratch directories, locked manifests and caches without a matching object. If valid and empty manifests coexist, adoption reports the empty count and keeps those files intact. Generation history starts after a successful managed build.
 - The adopted directory becomes subject to normal GC, including whole-cache eviction. Adoption itself never runs GC. Use `zig-cache build` or `zig-cache trace` going forward. No symlink is left behind. Native Zig, editor tools and tests can recreate a separate `.zig-cache`.
 - To return the **current contents** to the original checkout, preview with `zig-cache restore`, then use `zig-cache restore --apply`. Use the same compiler, cache home and worktree settings. Restore removes the wrapper's history and usage indexes. It cannot recover previously collected files. If a new `.zig-cache` exists, the move stops without replacing it.
 - When Git worktrees share a cache, both moves affect the shared entry. Only the checkout that adopted it can restore it. An evicted and recreated cache has no adoption record.
@@ -63,7 +63,7 @@ zig-cache stats --global
 zig-cache global
 ```
 
-- `inspect` ranks existing `.zig-cache` directories by logical size and share. Overlapping roots count each canonical cache path once. If some manifests are empty, only references confirmed by readable manifests are reported. Remaining bytes are marked unknown. Object pruning still requires complete manifests.
+- `inspect` ranks existing `.zig-cache` directories by logical size and share. Overlapping roots count each canonical cache path once. If some manifests are empty, only references confirmed by readable manifests are reported. Remaining bytes are marked unknown. Managed GC additionally checks generation history for each task.
 - `stats` ranks registered caches and shows totals for projects used within 24 hours and those idle longer. Shares exclude busy caches. Worktrees sharing a cache count once. Different Zig versions have separate caches.
 - `global` inventories Zig's shared cache by directory, file count, logical bytes and bytes last modified at least 30 days ago. It follows Zig's environment lookup (`ZIG_GLOBAL_CACHE_DIR`, then `XDG_CACHE_HOME/zig`, then `~/.cache/zig` on macOS and Linux). It skips symlinks and leaves missing directories absent. Age cannot tell you which files Zig will need again. All groups, including package downloads in `p/`, stay outside GC. `stats --global` runs both reports separately.
 
@@ -103,11 +103,19 @@ A successful trace lists the distinct local `o/<hash>` directories reported by Z
 - By default a successful managed invocation triggers a sweep at most once an hour. There is no timer when idle. A failed build keeps its exit status. Manual `gc` previews the policy even during the cooldown.
 - After a successful build, the last builder to obtain an exclusive lock reads the binary manifests in `h/` using `std.Build.Cache`. It records each input hash and its observed output in `local/.zig-cache-history-v1` with a checksum and atomic replacement. A cache hit does not create a new generation. The tool never calls `zig cache-cat` during collection.
 - Object-level collection requires proof that the same input now maps to another existing output. It preserves current references, generated inputs, unknown objects, and by default the two most recent distinct generations per input, including the current one. Only ordinary files in flat object directories are eligible. After 24 hours from **observed replacement**, older generations can be removed. Over budget, they can go sooner.
-- Binary decoding requires the exact Zig version used to build the wrapper. Missing, locked or incomplete manifests, inconsistent history, and incompatible compilers cause the collector to skip object pruning. On upgrade from 0.1.0, history starts at the first successful snapshot. Older objects without history remain protected from individual deletion.
+- Binary decoding requires the exact Zig version used to build the wrapper. Object pruning stops for the project if a recorded manifest is missing, a lock cannot be acquired, a nonempty manifest is malformed, all manifests are empty, or history is inconsistent. On upgrade from 0.1.0, history starts at the first successful snapshot. Older objects without history remain protected from individual deletion.
 - A managed cache idle for seven days expires as a whole, regardless of compiler version. If the total still exceeds the budget, entire idle caches are evicted in least-recently-used order. Projects used within the last hour are protected from whole-cache eviction. A small identity file stays behind for reuse.
 - Builds share a project lock. Collection skips busy projects and checks last use again under an exclusive lock. Sizes are logical file bytes. Busy caches, recently used projects, and live objects can leave the total above the **soft limit**. Reported bytes may differ from disk blocks freed.
 
 `inspect` searches recursively, skipping symlinks, other hidden directories, `target`, `zig-out`, `zig-pkg`, and `node_modules`. For complete scans it estimates flat object directories without observed references. GC also checks replacement history and only touches registered caches.
+
+### When a build leaves an empty manifest
+
+A failed build can leave a zero-byte file in `h/`. Zig 0.17.1 treats it as an unfinished cache miss. A one-byte file containing a single NUL is a valid manifest with no inputs.
+
+When `gc --explain` shows both complete and empty manifests, the collector locks the empty files until the sweep finishes for that project. It protects each unfinished task's own object key and every output in its history, even if a different task has replaced a shared output. Other tasks can record new generations and reclaim proven old outputs as usual. Unknown objects stay protected.
+
+For example, a failed ReleaseSmall build can leave one empty manifest while Debug builds continue. The wrapper leaves the empty file untouched. When Zig finishes that task successfully, its manifest can participate in history again. These rules govern individual objects. Whole-cache idle expiry and budget eviction still apply.
 
 ### Reading a decision
 

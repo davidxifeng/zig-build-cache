@@ -11,7 +11,25 @@ pub fn supported(version: c.Str) bool {
     return c.eq(version, builtin.zig_version_string);
 }
 
+// Retained through the caller's operation, including the last deletion.
+// Managed scans hold only unfinished files. Adoption holds every manifest.
+pub const Locks = struct {
+    files: std.ArrayList(std.Io.File) = .empty,
+
+    pub fn release(self: *Locks, app: c.App) void {
+        for (self.files.items) |file| file.close(app.io);
+        self.files.deinit(app.alloc);
+    }
+};
+
+const Mode = union(enum) {
+    inspect,
+    managed: *Locks,
+    move: *Locks,
+};
+
 pub const Snapshot = struct {
+    unfinished: std.AutoHashMapUnmanaged(Hash, void) = .empty,
     outputs: std.AutoHashMapUnmanaged(Hash, Hash) = .empty,
     live: std.AutoHashMapUnmanaged(Hash, void) = .empty,
 
@@ -52,32 +70,28 @@ pub const Snapshot = struct {
         try self.live.put(a, key, {});
     }
 
-    pub fn read(app: c.App, cache: c.Dir) !Snapshot {
-        return scan(app, cache, null, null);
+    pub fn read(app: c.App, cache: c.Dir, locks: *Locks) !Snapshot {
+        return scan(app, cache, .{ .managed = locks });
     }
 
-    // Inspection and moves can use positive references only. Do not expose
-    // the input/output map as a snapshot suitable for history or GC.
+    // Unfinished keys are retention hints only. They cannot establish live
+    // references for the read-only inspector or prove ownership for adoption.
     pub const Inspection = struct {
         live: std.AutoHashMapUnmanaged(Hash, void),
         empty: usize,
     };
 
     pub fn inspect(app: c.App, cache: c.Dir) !Inspection {
-        var empty: usize = 0;
-        const snapshot = try scan(app, cache, &empty, null);
-        return .{ .live = snapshot.live, .empty = empty };
+        const snapshot = try scan(app, cache, .inspect);
+        return .{ .live = snapshot.live, .empty = snapshot.unfinished.count() };
     }
 
-    // Keep every manifest exclusively locked until the caller has finished
-    // moving the directory. A shared lock can indicate an active cache hit.
-    pub fn forMove(app: c.App, cache: c.Dir, locks: *std.ArrayList(std.Io.File)) !Inspection {
-        var empty: usize = 0;
-        const snapshot = try scan(app, cache, &empty, locks);
-        return .{ .live = snapshot.live, .empty = empty };
+    pub fn forMove(app: c.App, cache: c.Dir, locks: *Locks) !Inspection {
+        const snapshot = try scan(app, cache, .{ .move = locks });
+        return .{ .live = snapshot.live, .empty = snapshot.unfinished.count() };
     }
 
-    fn scan(app: c.App, cache: c.Dir, empty: ?*usize, locks: ?*std.ArrayList(std.Io.File)) !Snapshot {
+    fn scan(app: c.App, cache: c.Dir, mode: Mode) !Snapshot {
         const h = try cache.openDir(app.io, "h", c.open_options);
         defer h.close(app.io);
         var snapshot: Snapshot = .{};
@@ -88,26 +102,38 @@ pub const Snapshot = struct {
             if (entry.kind != .file) return error.InvalidManifest;
             if (c.eq(entry.name, "timestamp")) continue;
             if (!c.isHash(entry.name)) return error.InvalidManifest;
-            if (locks) |held| try held.ensureUnusedCapacity(app.alloc, 1);
             const file = try h.openFile(app.io, entry.name, .{
                 .follow_symlinks = false,
-                .lock = if (locks != null) .exclusive else .shared,
+                .lock = if (mode == .inspect) .shared else .exclusive,
                 .lock_nonblocking = true,
             });
-            if (locks) |held| held.appendAssumeCapacity(file);
-            defer if (locks == null) file.close(app.io);
+            var retained = false;
+            defer if (!retained) file.close(app.io);
             const st = try file.stat(app.io);
-            if (st.kind != .file or st.size > 32 * c.mib) return error.InvalidManifest;
+            if (st.kind != .file or st.nlink != 1 or st.size > 32 * c.mib) return error.InvalidManifest;
+            const hold: ?*Locks = switch (mode) {
+                .inspect => null,
+                .managed => |locks| if (st.size == 0) locks else null,
+                .move => |locks| locks,
+            };
+            if (hold) |locks| {
+                try locks.files.append(app.alloc, file);
+                retained = true;
+            }
+            // Zig Manifest.checkLocked treats zero bytes as an unfinished
+            // miss. A single NUL is a valid, finalized no-input manifest.
             if (st.size == 0) {
-                const skipped = empty orelse return error.IncompleteManifest;
-                skipped.* += 1;
+                try snapshot.unfinished.put(app.alloc, entry.name[0..32].*, {});
                 continue;
             }
             try buffer.resize(app.alloc, @intCast(st.size));
             if (try file.readPositionalAll(app.io, buffer.items, 0) != st.size) return error.IncompleteManifest;
             try snapshot.parse(app.alloc, entry.name[0..32].*, buffer.items);
         }
-        if (snapshot.outputs.count() == 0) return error.NoManifests;
+        if (snapshot.outputs.count() == 0) {
+            if (snapshot.unfinished.count() != 0) return error.IncompleteManifest;
+            return error.NoManifests;
+        }
         return snapshot;
     }
 };
@@ -129,4 +155,16 @@ test "only object paths qualify as dependencies" {
     try snapshot.dependencies(a, "other/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/main.zig");
     try std.testing.expectEqual(1, snapshot.live.count());
     try std.testing.expect(snapshot.live.contains("0123456789abcdef0123456789abcdef".*));
+}
+
+test "a finalized no-input manifest is distinct from a zero-byte file" {
+    const a = std.testing.allocator;
+    var snapshot: Snapshot = .{};
+    defer snapshot.outputs.deinit(a);
+    defer snapshot.live.deinit(a);
+    const key: Hash = @splat('a');
+    try snapshot.parse(a, key, "\x00");
+    try std.testing.expect(snapshot.outputs.contains(key));
+    try std.testing.expect(snapshot.live.contains(snapshot.outputs.get(key).?));
+    try std.testing.expectEqual(0, snapshot.unfinished.count());
 }

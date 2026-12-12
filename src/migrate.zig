@@ -79,7 +79,7 @@ const Inventory = struct { bytes: u64, empty: usize };
 // Only a recognizable Zig cache may become subject to whole-project GC.
 // Require a real output matched by a binary manifest, reject foreign files,
 // links and build scratch data, and keep locks through the final rename.
-fn validate(app: c.App, cache: Dir, locks: *std.ArrayList(std.Io.File)) !Inventory {
+fn validate(app: c.App, cache: Dir, locks: *manifest.Locks) !Inventory {
     var bytes: u64 = 0;
     var walker = try cache.walk(app.alloc);
     defer walker.deinit();
@@ -164,14 +164,14 @@ fn migrate(app: c.App, direction: Direction, apply: bool, path: Str) !void {
     defer cache.close(app.io);
     if (!try store.lockFile(cache).tryLock(app.io, .exclusive)) return error.CacheBusy;
     const origin = try std.fmt.allocPrint(app.alloc, "{s}\n{s}\n{d}", .{ &key, &store.keyFor(base), (try cache.stat(app.io)).inode });
-    var locks: std.ArrayList(std.Io.File) = .empty;
-    defer for (locks.items) |file| file.close(app.io);
+    var locks: manifest.Locks = .{};
+    defer locks.release(app);
     const before = if (adopting) try state(app, cache) else undefined;
     var bytes: u64 = undefined;
     if (adopting) {
         const info = try validate(app, cache, &locks);
         bytes = info.bytes;
-        if (info.empty > 0) try app.print("Warning: {d} empty manifest{s}. Object pruning requires complete manifests.\n", .{ info.empty, if (info.empty == 1) "" else "s" });
+        if (info.empty > 0) try app.print("Found {d} empty manifest{s}. Affected outputs will be protected.\n", .{ info.empty, if (info.empty == 1) "" else "s" });
     } else {
         const saved = (try index.read(app, entry.?, store.origin)) orelse return error.NotAdopted;
         if (!c.eq(saved, origin)) return error.NotAdopted;

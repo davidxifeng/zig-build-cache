@@ -261,7 +261,7 @@ esac
         empty.touch()
         self.assertIn("empty manifest", self.cli("adopt", "--apply", cwd=repo))
         local = next(self.store.glob("*/local"))
-        self.assertIn("IncompleteManifest", self.cli("gc", "--explain"))
+        self.assertIn("1 complete, 1 empty", self.cli("gc", "--explain"))
         self.assertTrue((local / "h" / empty.name).exists())
         fd = os.open(local.parent, os.O_RDONLY)
         try:
@@ -403,7 +403,9 @@ esac
             obj.mkdir(parents=True)
             with (obj / "artifact").open("wb") as f:
                 f.truncate(mb * 1024**2)
-        self.assertIn("IncompleteManifest", self.cli("gc", "--apply", ZCACHE_MAX_MIB="1"))
+        result = self.cli("gc", "--apply", "--explain", ZCACHE_MAX_MIB="1")
+        self.assertIn("no recorded replacement", result)
+        self.assertTrue((local / "o" / ("c" * 32)).exists())
         cache = self.base / "project/.zig-cache"
         local.rename(cache)
         out = self.cli("inspect", "project", str(cache), "project/.zig-cache")
@@ -411,6 +413,107 @@ esac
         self.assertIn("2.0 MiB referenced, 1.0 MiB unknown", out)
         self.assertNotIn("unreferenced", out)
         self.assertIn("100.0%", out)
+
+    def test_unfinished_task_protects_all_its_outputs_even_when_shared(self):
+        local = self.register("mixed")
+        h = local / "h"
+        h.mkdir()
+        task, unfinished, shared, last, old, disposable = (ch * 32 for ch in "abcdef")
+        (h / task).write_bytes(b"\0")
+        pending = h / unfinished
+        pending.touch()
+        def digest(key):
+            output = subprocess.check_output(["zig", "cache-cat", h / key], text=True)
+            return re.search(r'\.discovered_hash = "(\w{32})"', output)[1]
+        current = digest(task)
+        o = local / "o"
+        for key in (current, unfinished, shared, last, old, disposable):
+            (o / key).mkdir(parents=True)
+            (o / key / "payload").write_bytes(b"cache")
+        # Complete task can prove replacement of four objects. Three of
+        # those also belong to the unfinished task and must remain protected.
+        history = local / ".zig-cache-history-v1"
+        pending_rows = [f"{unfinished} {last} 0", f"{unfinished} {shared} 1",
+                        f"{unfinished} {old} 1"]
+        rows = [f"{task} {current} 0", f"{task} {unfinished} 1", f"{task} {shared} 1",
+                f"{task} {last} 1", f"{task} {disposable} 1", *pending_rows]
+        body = ("\n".join(rows) + "\n").encode()
+        original = hashlib.sha256(body).hexdigest().encode() + b"\n" + body
+        history.write_bytes(original)
+        preview = self.cli("gc", "--explain", ZCACHE_KEEP_GENERATIONS="1")
+        self.assertIn("1 complete, 1 empty", preview)
+        for key in (unfinished, shared, last, old):
+            self.assertIn(f"Keep {key}  empty manifest for {unfinished}", preview)
+        self.assertEqual(1, preview.count("Would remove"))
+        self.assertIn(disposable, preview)
+        self.assertEqual(original, history.read_bytes())
+
+        # A locked or nonempty broken record must still veto the entire scan.
+        with pending.open("rb") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            self.assertIn("WouldBlock", self.cli("gc", "--apply"))
+        pending.write_bytes(b"truncated")
+        self.assertIn("IncompleteManifest", self.cli("gc", "--apply"))
+        self.assertTrue((o / disposable).exists())
+        pending.write_bytes(b"")
+        self.cli("gc", "--apply", ZCACHE_KEEP_GENERATIONS="1")
+        self.assertFalse((o / disposable).exists())
+        for key in (unfinished, shared, last, old, current):
+            self.assertTrue((o / key).is_dir())
+        self.assertEqual(b"", pending.read_bytes())
+        self.assertEqual(original, history.read_bytes())
+
+        # Rewriting history for the complete task leaves unfinished rows intact.
+        self.register("mixed")
+        updated = history.read_text().splitlines()[1:]
+        self.assertEqual(pending_rows, [line for line in updated if line.startswith(unfinished)])
+        self.assertNotIn(f"{task} {disposable} 1", updated)
+        pending.write_bytes(b"\0")
+        self.assertIn("HistoryOutOfDate", self.cli("gc", "--apply"))
+        new = digest(unfinished)
+        (o / new).mkdir()
+        (o / new / "file").touch()
+        self.register("mixed")
+        self.assertIn(f"{unfinished} {new} 0", history.read_text())
+        self.assertIn(shared, self.cli("gc", ZCACHE_KEEP_GENERATIONS="1"))
+        self.assertNotIn("empty manifest", self.cli("gc", "--explain"))
+
+    def test_real_failed_build_does_not_block_other_generations(self):
+        repo = self.base / "interrupted"
+        repo.mkdir()
+        subprocess.run(["zig", "init"], cwd=repo, env=self.env, check=True, capture_output=True)
+        source = repo / "src/main.zig"
+        source.write_text("invalid syntax")
+        self.cli("build", "-Doptimize=ReleaseSmall", real=True, cwd=repo, status=1)
+        local = next(self.store.glob("*/local"))
+        history = local / ".zig-cache-history-v1"
+        self.assertFalse(history.exists())
+
+        def empty_manifests():
+            return {p.name: (p.stat().st_ino, p.stat().st_mtime_ns)
+                    for p in (local / "h").glob("?" * 32) if p.stat().st_size == 0}
+        interrupted = empty_manifests()
+        self.assertTrue(interrupted)
+        for name in ("first", "second", "third"):
+            source.write_text('pub fn main() void { @import("std").debug.print("' + name + '", .{}); }\n')
+            self.cli("build", real=True, cwd=repo)
+        self.assertEqual(3, len(list(local.glob("o/*/interrupted"))))
+        self.assertTrue(history.exists())
+        recorded = {line.split()[0] for line in history.read_text().splitlines()[1:]}
+        self.assertTrue(recorded.isdisjoint(interrupted))
+        result = self.cli("gc", "--apply", "--explain", real=True, ZCACHE_MAX_MIB="1")
+        self.assertIn("Generation 3", result)
+        self.assertIn("Protecting unfinished tasks", result)
+        self.assertEqual(2, len(list(local.glob("o/*/interrupted"))))
+        self.assertEqual(interrupted, empty_manifests())
+        warm = self.cli("build", "--summary", "all", cwd=repo, real=True)
+        self.assertRegex(warm, r"compile exe interrupted .*cached")
+        # Only Zig writes to h/. Completing the failed task restores its history.
+        self.cli("build", "-Doptimize=ReleaseSmall", cwd=repo, real=True)
+        self.assertFalse(empty_manifests())
+        recorded = {line.split()[0] for line in history.read_text().splitlines()[1:]}
+        self.assertTrue(recorded.intersection(interrupted))
+        self.assertNotIn("Protecting unfinished tasks", self.cli("gc", "--explain", real=True))
 
     def test_trace_requires_managed_noninteractive_build(self):
         for args in (("run",), ("--watch",), ("test", "install"), ("--cache-dir", "tmp")):
