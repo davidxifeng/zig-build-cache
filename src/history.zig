@@ -21,8 +21,11 @@ pub const Proof = struct {
     input: Hash,
     generation: usize,
     replaced: i64,
+    shared: bool = false,
 };
 pub const Proofs = struct {
+    current: std.AutoHashMapUnmanaged(Hash, void) = .empty,
+    has_previous: std.AutoHashMapUnmanaged(Hash, void) = .empty,
     replaced: std.AutoHashMapUnmanaged(Hash, Proof) = .empty,
     protected: std.AutoHashMapUnmanaged(Hash, Hash) = .empty,
 };
@@ -147,12 +150,15 @@ pub fn proofs(app: c.App, local: c.Dir, o: c.Dir, snapshot: *const manifest.Snap
         if (snapshot.unfinished.contains(input)) continue;
         const current = snapshot.outputs.get(input) orelse return error.MissingManifest;
         if (!c.eq(&versions[0].output, &current) or !try exists(app, o, current)) return error.HistoryOutOfDate;
+        try result.current.put(app.alloc, input, {});
         for (versions[1..], 2..) |v, rank| {
+            if (try exists(app, o, v.output)) try result.has_previous.put(app.alloc, input, {});
             const proof = try result.replaced.getOrPut(app.alloc, v.output);
             // Shared outputs get the strongest retention of all their users.
             if (!proof.found_existing) {
                 proof.value_ptr.* = .{ .input = input, .generation = rank, .replaced = v.replaced };
             } else {
+                proof.value_ptr.shared = true;
                 if (rank < proof.value_ptr.generation) {
                     proof.value_ptr.input = input;
                     proof.value_ptr.generation = rank;

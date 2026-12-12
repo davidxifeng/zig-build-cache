@@ -8,6 +8,23 @@ One native executable. No daemon, shell edits, or replacement compiler. Built an
 
 ## Get started
 
+### macOS with Homebrew
+
+On macOS 14 or later install the universal Apple Silicon and Intel binary from the [Homebrew tap](https://github.com/davidxifeng/homebrew-tap).
+
+```sh
+brew install davidxifeng/tap/zig-cache
+zig-cache doctor
+```
+
+Homebrew installs Zig as a dependency and manages the wrapper. Installation leaves shell profiles, projects and caches untouched. Use `brew upgrade davidxifeng/tap/zig-cache` to update and `brew uninstall zig-cache` to uninstall. Caches survive uninstall.
+
+Check `type -a zig-cache` for older copies. Project shims can call or link to the stable `$(brew --prefix)/bin/zig-cache` path. Avoid versioned Cellar paths. For a mise project verify the effective version and paths with `mise exec -- zig-cache doctor .`.
+
+This release needs Zig 0.17.1 for object pruning. After a compiler upgrade, check object analysis in `doctor`. Set `ZCACHE_ZIG` to the absolute path of a matching compiler if needed.
+
+### Build from source
+
 Build from the checkout with Zig 0.17.1 on PATH.
 
 ```sh
@@ -228,18 +245,28 @@ ZCACHE_AUTO_GC=off zig-cache build     # build and record history only
 
 - The wrapper sets [Zig's local cache directory](https://ziglang.org/documentation/master/build.html) for the child process. It handles `build`, `test`, `run`, `build-exe`, `build-lib`, `build-obj`, and `test-obj`. Explicit `--cache-dir` or `ZIG_LOCAL_CACHE_DIR` bypass management. Arguments after `--` are passed to the program.
 - After a successful build, the last builder to obtain an exclusive lock reads the binary manifests in `h/` using `std.Build.Cache`. It records each input hash and its observed output in `local/.zig-cache-history-v1` with a checksum and atomic replacement. A cache hit does not create a new generation. The tool never calls `zig cache-cat` during collection.
-- Pruning a generation in `o/` requires proof that the same input now maps to another existing output. It preserves current references, generated inputs, unknown objects, and by default the two most recent distinct generations per input, including the current one. Only ordinary files in flat object directories are eligible. After 24 hours from **observed replacement**, older generations can be removed. Over budget, they can go sooner.
-- Binary decoding requires the exact Zig version used to build the wrapper. Object pruning stops for the project if a recorded manifest is missing, a lock cannot be acquired, a nonempty manifest is malformed, all manifests are empty, or history is inconsistent. On upgrade from 0.1.0, history starts at the first successful snapshot. Older objects without history remain protected from individual deletion.
+- Ordinary generation pruning in `o/` requires proof that the same input now maps to another existing output. It preserves current references, generated inputs, unknown objects, and by default the two most recent distinct generations per input, including the current one. Only ordinary files in flat object directories are eligible. After 24 hours from **observed replacement**, older generations can be removed. Over budget, they can go sooner.
+- Binary decoding requires the exact Zig version used to build the wrapper. Object pruning stops for the project if a recorded manifest is missing, a lock cannot be acquired, a nonempty manifest is malformed, all manifests are empty, or history is inconsistent. On upgrade from 0.1.0, history starts at the first successful snapshot. The pressure pass below describes the narrow exception for adopted files.
 - A managed cache idle for seven days expires as a whole, regardless of compiler version. If the total still exceeds the budget, entire idle caches are evicted in least-recently-used order. Projects used within the last hour are protected from whole-cache eviction. A small identity file stays behind for reuse.
 - Builds share a project lock. Collection skips busy projects and checks last use again under an exclusive lock. Sizes are logical file bytes. Busy caches, recently used projects, and live objects can leave the total above the **soft limit**. Reported bytes may differ from disk blocks freed.
 
 `inspect` searches recursively, skipping symlinks, other hidden directories, `target`, `zig-out`, `zig-pkg`, and `node_modules`. For complete scans it estimates flat object directories without observed references. GC also checks replacement history and only touches registered caches.
 
+### Keeping active projects within budget
+
+Starting with 0.13.0, if ordinary collection leaves the store over budget or below the disk reserve, a second pass can reclaim old compiler outputs in an active checkout. It stops when both targets are met. This also works with a single project. Over budget, `stats` breaks down object bytes by reference, protection, older generation and missing history before reclamation. Use `gc --explain` for individual decisions.
+
+- A superseded test executable may have one remaining consumer. The collector can invalidate a single-input test run with no nonempty output or downstream users. Other dependencies veto removal.
+- For a private checkout, the collector compares Zig digests of regular `.zig` files up to 8 MiB under `src/`. Changed sources and enough newer builds of the same name can retire obsolete tasks. Previous generations go first. A later pass can invalidate the last manifest. The latest `ZCACHE_KEEP_GENERATIONS` same-name compiler outputs by modification time stay protected.
+- A valid adoption receipt can qualify a pre-adoption executable and its matching `*_zcu.o` without replacement history if a newer known build of the same name exists. Shared worktrees skip source comparisons and the adoption exception.
+
+This pass holds exclusive manifest locks and skips traced outputs, unfinished tasks, busy files and unknown layouts. It truncates and syncs affected manifests in place before removing verified files. Zig can rebuild an evicted version on demand. Interruption can leave a partial sweep. The budget remains a soft target.
+
 ### When a build leaves an empty manifest
 
 A failed build can leave a zero-byte file in `h/`. Zig 0.17.1 treats it as an unfinished cache miss. A one-byte file containing a single NUL is a valid manifest with no inputs.
 
-When `gc --explain` shows both complete and empty manifests, the collector locks the empty files until the sweep finishes for that project. It protects each unfinished task's own object key and every output in its history, even if a different task has replaced a shared output. Other tasks can record new generations and reclaim proven old outputs as usual. Unknown objects stay protected.
+When `gc --explain` shows both complete and empty manifests, the collector locks the empty files until the sweep finishes for that project. It protects each unfinished task's own object key and every output in its history, even if a different task has replaced a shared output. Other tasks can record new generations and reclaim proven old outputs as usual. Unrecognized objects stay protected.
 
 For example, a failed ReleaseSmall build can leave one empty manifest while Debug builds continue. The wrapper leaves the empty file untouched. When Zig finishes that task successfully, its manifest can participate in history again. These rules govern individual objects. Whole-cache idle expiry and budget eviction still apply.
 
@@ -279,5 +306,7 @@ scripts/package.sh
 ```
 
 The integration suite needs Python 3 and Git. It uses temporary repositories and a real Zig edit, warm rebuild, worktree switch, and eviction cycle. The packaging script writes a native archive and SHA-256 checksum under `dist/`. It does not publish anything.
+
+On macOS, `scripts/homebrew.sh` produces a universal archive, checksum and `dist/zig-cache.rb`. Upload that archive and checksum to the matching GitHub release before copying the formula from the same build to `Formula/zig-cache.rb` in the tap. The script does not publish changes.
 
 Inspired by [huacnlee/cargo](https://github.com/huacnlee/cargo) and its shared build directories and automatic garbage collection.

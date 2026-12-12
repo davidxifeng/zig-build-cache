@@ -60,6 +60,15 @@ pub const Payload = struct {
     bytes: u64 = 0,
 
     pub fn open(app: c.App, o: Dir, key: store.Key, cutoff: i64) !Payload {
+        return openChecked(app, o, key, cutoff, false);
+    }
+
+    // Managed builds on Linux may produce a single ELF executable.
+    pub fn openManaged(app: c.App, o: Dir, key: store.Key) !Payload {
+        return openChecked(app, o, key, std.math.maxInt(i64), true);
+    }
+
+    fn openChecked(app: c.App, o: Dir, key: store.Key, cutoff: i64, managed: bool) !Payload {
         const io = app.io;
         const dir = try o.openDir(io, &key, c.open_options);
         errdefer dir.close(io);
@@ -87,7 +96,7 @@ pub const Payload = struct {
             self.bytes += st.size;
         }
         switch (self.len) {
-            1 => if (self.parts[0].kind != .object and self.parts[0].kind != .archive) return error.UnknownOutput,
+            1 => if (self.parts[0].kind != .object and self.parts[0].kind != .archive and !(managed and self.parts[0].kind == .executable)) return error.UnknownOutput,
             2 => if (!self.parts[0].matches(self.parts[1]) and !self.parts[1].matches(self.parts[0])) return error.UnknownOutput,
             else => return error.UnknownOutput,
         }

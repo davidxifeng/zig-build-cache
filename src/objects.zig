@@ -7,6 +7,7 @@ const Hash = manifest.Hash;
 const Usage = @import("usage.zig").Usage;
 const discovery = @import("discovery.zig");
 const history = @import("history.zig");
+const pressure = @import("pressure.zig");
 
 pub const Object = struct {
     key: Hash,
@@ -24,8 +25,8 @@ pub const Object = struct {
     }
 };
 
-// A managed object must have a proven replacement. The read-only scan can
-// still report estimates for unmanaged projects that have no history.
+// Ordinary generation pruning and inspection accept flat directories.
+// The pressure pass verifies individual compiler files separately.
 fn flatSize(app: c.App, objects: c.Dir, key: Hash) !?u64 {
     const dir = try objects.openDir(app.io, &key, c.open_options);
     defer dir.close(app.io);
@@ -41,12 +42,15 @@ fn flatSize(app: c.App, objects: c.Dir, key: Hash) !?u64 {
 }
 
 pub const Plan = struct {
+    pressure: pressure.Plan = .{},
     items: []Object,
     tracked: u64,
     live_tmp: std.AutoHashMapUnmanaged(@import("scratch.zig").Key, void),
 };
 
-pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage, locks: *manifest.Locks, explain: bool) !Plan {
+pub const Context = struct { dir: c.Dir, key: Hash, label: Str };
+
+pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage, locks: *manifest.Locks, explain: bool, ctx: Context) !Plan {
     var tracked: u64 = 0;
     const snapshot = try manifest.Snapshot.read(app, cache, locks);
     if (explain and snapshot.unfinished.count() > 0) {
@@ -55,6 +59,12 @@ pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage,
         });
     }
     const proofs = try history.proofs(app, cache, objects, &snapshot);
+    const extra: pressure.Plan = if (locks.pressure)
+        try pressure.Plan.collect(app, ctx.dir, cache, objects, ctx.key, ctx.label, &snapshot, locks, &proofs, usage)
+    else
+        .{};
+    var selected: std.AutoHashMapUnmanaged(Hash, void) = .empty;
+    for (extra.items) |item| try selected.put(app.alloc, item.key, {});
     const keep = try app.generations();
     var result: std.ArrayList(Object) = .empty;
     var iter = objects.iterate();
@@ -71,6 +81,7 @@ pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage,
                 continue;
             }
         }
+        if (selected.contains(key)) continue;
         if (snapshot.live.contains(key)) {
             if (explain) try app.print("  Keep {s}  referenced by a manifest\n", .{&key});
             continue;
@@ -94,7 +105,41 @@ pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage,
         try result.append(app.alloc, .{ .key = key, .bytes = bytes, .proof = proof, .last_seen = if (hit) |use| use.last else null });
     }
     std.mem.sort(Object, result.items, {}, Object.older);
-    return .{ .items = result.items, .tracked = tracked, .live_tmp = snapshot.live_tmp };
+    return .{ .items = result.items, .tracked = tracked, .live_tmp = snapshot.live_tmp, .pressure = extra };
+}
+
+// Counts describe the references before a sweep. Use gc --explain to see
+// which stale tasks pressure could invalidate.
+pub fn report(app: c.App, cache: c.Dir, now: i64) !void {
+    const o = try cache.openDir(app.io, "o", c.open_options);
+    defer o.close(app.io);
+    const snapshot = try manifest.Snapshot.forStats(app, cache);
+    const proofs = try history.proofs(app, cache, o, &snapshot);
+    const traces = try @import("usage.zig").load(app, cache, now);
+    const keep = try app.generations();
+    var referenced: u64 = 0;
+    var unknown: u64 = 0;
+    var retained: u64 = 0;
+    var older: u64 = 0;
+    var iter = o.iterate();
+    while (try iter.next(app.io)) |entry| {
+        if (entry.kind != .directory or !c.isHash(entry.name)) continue;
+        const key = entry.name[0..32].*;
+        const dir = try o.openDir(app.io, &key, c.open_options);
+        defer dir.close(app.io);
+        const size = try app.size(dir);
+        const pinned = if (traces.seen.get(key)) |use| use.pinned else false;
+        if (proofs.protected.contains(key) or pinned) {
+            retained += size;
+        } else if (snapshot.live.contains(key)) {
+            referenced += size;
+        } else if (proofs.replaced.get(key)) |proof| {
+            if (proof.generation <= keep) retained += size else older += size;
+        } else unknown += size;
+    }
+    try app.print("  Objects: {d:.1} MiB referenced, {d:.1} MiB protected, {d:.1} MiB older, {d:.1} MiB without history. See gc --explain.\n", .{
+        c.sizeMiB(referenced), c.sizeMiB(retained), c.sizeMiB(older), c.sizeMiB(unknown),
+    });
 }
 
 const Estimate = struct {

@@ -1,6 +1,6 @@
 //! A preview and an actual sweep use the same plan. Logical sizes exclude
-//! busy entries and metadata. Only unreferenced objects can be evicted in
-//! recently used projects, even when their working set exceeds the budget.
+//! busy entries and metadata. Pressure can retire verified obsolete tasks
+//! without evicting an active checkout.
 const std = @import("std");
 const c = @import("common.zig");
 const disk = @import("disk.zig");
@@ -165,9 +165,9 @@ const Sweep = struct {
             return;
         };
         if (self.explain) try traces.summary().report(app);
-        var locks: manifest.Locks = .{};
+        var locks: manifest.Locks = .{ .pressure = self.needsSpace(), .apply = self.mode != .preview };
         defer locks.release(scratch);
-        var plan = objects.candidates(scratch, local, o, &traces, &locks, self.explain) catch |err| {
+        var plan = objects.candidates(scratch, local, o, &traces, &locks, self.explain, .{ .dir = dir, .key = entry.key, .label = entry.info.label }) catch |err| {
             if (self.mode != .automatic) try app.print("Skipped object analysis for {s} ({s})\n", .{ entry.info.label, @errorName(err) });
             return;
         };
@@ -189,6 +189,30 @@ const Sweep = struct {
             try self.remove(o, &obj.key, obj.bytes, entry.info.label);
             entry.bytes -|= obj.bytes;
             if (obj.last_seen != null) plan.tracked -|= obj.bytes;
+        }
+        for (plan.pressure.items, 0..) |item, i| {
+            if (!self.needsSpace()) {
+                if (self.explain) try app.print("  Keep {s}  pressure relieved\n", .{&item.key});
+                continue;
+            }
+            const bytes = plan.pressure.process(scratch, local, o, &locks, i) catch |err| switch (err) {
+                error.WouldBlock => continue,
+                else => return err,
+            };
+            if (self.explain) {
+                const reason: Str = switch (item.reason) {
+                    .changed_source => "changed Zig source",
+                    .changed_history => "older generation of changed Zig source",
+                    .superseded_test => "superseded test executable",
+                    .adopted_output => "pre-adoption compiler output",
+                };
+                try app.print("  Pressure: {s}  {s}\n", .{ reason, item.name });
+                for ([_]?store.Key{ item.run, item.owner }) |maybe| {
+                    if (maybe) |input| try app.print("    {s} h/{s}\n", .{ if (locks.apply) "Invalidated" else "Would invalidate", &input });
+                }
+            }
+            try self.account(&item.key, bytes, entry.info.label);
+            entry.bytes -|= bytes;
         }
     }
 
@@ -218,6 +242,18 @@ const Sweep = struct {
         }
     }
 
+    fn reportObjects(self: *Sweep, entry: Entry) !void {
+        const dir = try self.reacquire(entry) orelse return;
+        defer dir.close(self.app.io);
+        const local = try dir.openDir(self.app.io, "local", c.open_options);
+        defer local.close(self.app.io);
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        var app = self.app;
+        app.alloc = arena.allocator();
+        try objects.report(app, local, self.now);
+    }
+
     fn sweep(self: *Sweep, compiler: Str, entries: []Entry) !void {
         if (self.mode == .stats) {
             var recent: u64 = 0;
@@ -231,6 +267,11 @@ const Sweep = struct {
                     c.sizeMiB(entry.bytes), share, idle, entry.info.version, entry.info.label,
                 });
                 if (entry.trace) |t| try t.report(self.app) else try self.app.print("  Invalid trace data\n", .{});
+                if (self.needsSpace() and manifest.supported(entry.info.version)) {
+                    self.reportObjects(entry) catch |err| if (err != error.FileNotFound) {
+                        try self.app.print("  Object breakdown unavailable ({s})\n", .{@errorName(err)});
+                    };
+                }
             }
             try self.app.print("Managed caches: {d}. Zig versions: {d}. Used within 24h: {d:.1} MiB. Idle 24h or more: {d:.1} MiB.\n", .{
                 entries.len, versions.count(), c.sizeMiB(recent), c.sizeMiB(self.total - recent),

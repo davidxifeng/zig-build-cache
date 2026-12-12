@@ -13,11 +13,18 @@ pub fn supported(version: c.Str) bool {
 }
 
 // Retained through the caller's operation, including the last deletion.
-// Managed scans hold only unfinished files. Adoption holds every manifest.
+// Pressure sweeps and adoption keep all locks. Ordinary scans hold only
+// unfinished files.
 pub const Locks = struct {
     files: std.ArrayList(std.Io.File) = .empty,
     budget: c.DescriptorBudget = .{},
     additional: usize = 0,
+    pressure: bool = false,
+    apply: bool = false,
+    records: std.AutoHashMapUnmanaged(Hash, Record) = .empty,
+    h_stat: ?std.Io.File.Stat = null,
+
+    pub const Record = struct { file: std.Io.File, stat: std.Io.File.Stat };
 
     pub fn prepare(self: *Locks) void {
         self.budget.prepare(self.additional + self.files.items.len);
@@ -26,6 +33,7 @@ pub const Locks = struct {
     pub fn release(self: *Locks, app: c.App) void {
         for (self.files.items) |file| file.close(app.io);
         self.files.deinit(app.alloc);
+        self.records.deinit(app.alloc);
     }
 };
 
@@ -98,6 +106,10 @@ pub const Snapshot = struct {
         empty: usize,
     };
 
+    pub fn forStats(app: c.App, cache: c.Dir) !Snapshot {
+        return scan(app, cache, .inspect);
+    }
+
     pub fn inspect(app: c.App, cache: c.Dir) !Inspection {
         const snapshot = try scan(app, cache, .inspect);
         return .{ .live = snapshot.live, .empty = snapshot.unfinished.count() };
@@ -111,6 +123,8 @@ pub const Snapshot = struct {
     fn scan(app: c.App, cache: c.Dir, mode: Mode) !Snapshot {
         const h = try cache.openDir(app.io, "h", c.open_options);
         defer h.close(app.io);
+        const pressure = mode == .managed and mode.managed.pressure;
+        if (pressure) mode.managed.h_stat = try h.stat(app.io);
         var snapshot: Snapshot = .{};
         var iter = h.iterate();
         var buffer: std.ArrayList(u8) = .empty;
@@ -120,8 +134,10 @@ pub const Snapshot = struct {
             if (c.eq(entry.name, "timestamp")) continue;
             if (!c.isHash(entry.name)) return error.InvalidManifest;
             if (mode == .move) mode.move.prepare();
+            if (mode == .managed) mode.managed.prepare();
             const file = try h.openFile(app.io, entry.name, .{
                 .follow_symlinks = false,
+                .mode = if (pressure and mode.managed.apply) .read_write else .read_only,
                 .lock = if (mode == .inspect) .shared else .exclusive,
                 .lock_nonblocking = true,
             });
@@ -131,7 +147,7 @@ pub const Snapshot = struct {
             if (st.kind != .file or st.nlink != 1 or st.size > 32 * c.mib) return error.InvalidManifest;
             const hold: ?*Locks = switch (mode) {
                 .inspect => null,
-                .managed => |locks| if (st.size == 0) locks else null,
+                .managed => |locks| if (pressure or st.size == 0) locks else null,
                 .move => |locks| locks,
             };
             if (hold) |locks| {
@@ -144,10 +160,12 @@ pub const Snapshot = struct {
                 try snapshot.unfinished.put(app.alloc, entry.name[0..32].*, {});
                 continue;
             }
+            if (pressure) try mode.managed.records.put(app.alloc, entry.name[0..32].*, .{ .file = file, .stat = st });
             try buffer.resize(app.alloc, @intCast(st.size));
             if (try file.readPositionalAll(app.io, buffer.items, 0) != st.size) return error.IncompleteManifest;
             try snapshot.parse(app.alloc, entry.name[0..32].*, buffer.items);
         }
+        if (pressure and !c.sameStat(mode.managed.h_stat.?, try h.stat(app.io))) return error.SourceChanged;
         if (snapshot.outputs.count() == 0) {
             if (snapshot.unfinished.count() != 0) return error.IncompleteManifest;
             return error.NoManifests;

@@ -1322,6 +1322,119 @@ exit "${STATUS:-0}"
         self.cli("gc", "--apply", real=True, ZCACHE_MAX_MIB="1")
         self.assertFalse(local.exists())
 
+    def test_pressure_retires_old_test_runs_without_losing_warm_hits(self):
+        repo = self.base / "testruns"
+        repo.mkdir()
+        subprocess.run(["zig", "init"], cwd=repo, env=self.env, check=True, capture_output=True)
+        source = repo / "src/main.zig"
+        def build(i, **options):
+            source.write_text(f'test "iteration {i}" {{ try @import("std").testing.expect(true); }}\n')
+            return self.cli("build", "test", "--summary", "all", cwd=repo, real=True, **options)
+        for i in range(3):
+            build(i, ZCACHE_AUTO_GC="off")
+        local = next(self.store.glob("*/local"))
+        before = set(local.glob("o/*/test"))
+        self.assertEqual(4, len(before))
+        self.assertNotIn("Would remove", self.cli("gc", real=True))
+        small = dict(ZCACHE_MAX_MIB="1")
+        preview = self.cli("gc", "--explain", real=True, **small)
+        self.assertIn("superseded test executable", preview)
+        self.assertIn("MiB referenced", self.cli("stats", **small))
+        self.assertEqual(before, set(local.glob("o/*/test")))
+        key = re.search(r"Would invalidate h/(\w{32})", preview)[1]
+        ref = local / "h" / key
+        original = ref.read_bytes()
+        inode = ref.stat().st_ino
+        old = re.search(rb"o/(\w{32})/test", original)[1].decode()
+        binary = local / "o" / old / "test"
+        with binary.open("rb") as file:
+            fcntl.flock(file, fcntl.LOCK_SH)
+            self.cli("gc", "--apply", real=True, **small)
+        self.assertEqual(original, ref.read_bytes())
+        # A second consumer vetoes the exception for leaf test runs.
+        duplicate = local / "h" / ("e" * 32)
+        duplicate.write_bytes(original)
+        self.cli("gc", "--apply", real=True, **small)
+        self.assertTrue(binary.exists())
+        duplicate.unlink()
+        self.assertIn(old, self.cli("gc", "--apply", real=True, **small))
+        self.assertFalse(binary.exists())
+        self.assertEqual((inode, 0), (ref.stat().st_ino, ref.stat().st_size))
+        self.assertEqual(3, len(list(local.glob("o/*/test"))))
+        # Two other changes under per-build collection cannot accumulate
+        # additional copies. Reverting to an evicted version must also work.
+        for i in (3, 4, 0):
+            build(i, ZCACHE_AUTO_GC="always", ZCACHE_KEEP_GENERATIONS="1", **small)
+            self.assertEqual(2, len(list(local.glob("o/*/test"))))
+        warm = self.cli("build", "test", "--summary", "all", cwd=repo, real=True)
+        self.assertEqual(2, warm.count("run test cached"))
+
+    def test_pressure_requires_stale_source_and_respects_trace_and_extra_files(self):
+        repo = self.base / "variants"
+        repo.mkdir()
+        subprocess.run(["zig", "init"], cwd=repo, env=self.env, check=True, capture_output=True)
+        main = repo / "src/main.zig"
+        main.write_text('pub fn main() void { @import("std").debug.print("old", .{}); }\n')
+        self.cli("build", cwd=repo, real=True)
+        local = next(self.store.glob("*/local"))
+        old = next(local.glob("o/*/variants"))
+        key = old.parent.name
+        (repo / "src/next.zig").write_text(main.read_text().replace("old", "new"))
+        script = repo / "build.zig"
+        script.write_text(script.read_text().replace("src/main.zig", "src/next.zig"))
+        self.cli("build", cwd=repo, real=True)
+        small = dict(ZCACHE_MAX_MIB="1", ZCACHE_KEEP_GENERATIONS="1")
+        self.assertNotIn(key, self.cli("gc", real=True, **small))
+        main.write_text(main.read_text().replace("old", "alt"))
+        self.assertNotIn(key, self.cli("gc", real=True, ZCACHE_MAX_MIB="1"))
+        extra = old.parent / "extra"
+        extra.write_text("unknown")
+        self.assertNotIn(key, self.cli("gc", "--apply", real=True, **small))
+        extra.unlink()
+        usage = local / ".zig-cache-usage-v1"
+        data = f"{int(time.time())} {'a'*32} 10 {key}\n".encode()
+        usage.write_bytes(hashlib.sha256(data).hexdigest().encode() + b"\n" + data)
+        self.assertNotIn(key, self.cli("gc", "--apply", real=True, **small))
+        usage.unlink()
+        plan = self.cli("gc", "--explain", real=True, **small)
+        self.assertIn("changed Zig source", plan)
+        self.assertIn(key, plan)
+        self.assertTrue(old.exists())
+        self.assertIn(key, self.cli("gc", "--apply", real=True, **small))
+        self.assertFalse(old.exists())
+        self.assertNotIn("Would remove", self.cli("gc", real=True, **small))
+        self.assertRegex(self.cli("build", "--summary", "all", cwd=repo, real=True),
+                         r"compile exe variants .*cached")
+
+    def test_pressure_adoption_requires_valid_receipt_and_older_pair(self):
+        repo, cache = self.existing()
+        original_dir = next(cache.glob("o/*"))
+        text = subprocess.check_output(["zig", "cache-cat", cache / "h" / original_dir.name], text=True)
+        current = original_dir.rename(cache / "o" / re.search(r'\.discovered_hash = "(\w{32})"', text)[1])
+        key = "d" * 32
+        prior = cache / "o" / key
+        prior.mkdir()
+        for directory in (prior, current):
+            for file in directory.iterdir():
+                file.unlink()
+            (directory / "thing").write_bytes(b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x02" + bytes(64))
+            (directory / "thing_zcu.o").write_bytes(b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x01" + bytes(64))
+        for file in prior.iterdir():
+            age(file, DAY)
+        self.cli("adopt", "--apply", cwd=repo)
+        local = self.register(repo.name)
+        (local / "data").write_bytes(bytes(1024**2))
+        opts = dict(ZCACHE_MAX_MIB="1")
+        receipt = local.parent / ".zig-cache-origin-v1"
+        original = receipt.read_bytes()
+        receipt.write_bytes(b"bad")
+        self.assertNotIn(key, self.cli("gc", "--apply", **opts))
+        receipt.write_bytes(original)
+        self.assertIn("pre-adoption compiler output", self.cli("gc", "--explain", **opts))
+        self.assertIn(key, self.cli("gc", "--apply", **opts))
+        self.assertFalse((local / "o" / key).exists())
+        self.assertTrue((local / "o" / current.name / "thing").is_file())
+
     def test_linux_target_without_zcu_objects(self):
         # ELF outputs can be plain executables with no sibling *_zcu.o.
         repo = self.base / "linuxdemo"
