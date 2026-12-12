@@ -23,37 +23,6 @@ fn requireAbsent(app: c.App, parent: Dir, name: Str) !void {
     return error.DestinationExists;
 }
 
-fn contains(parent: Str, child: Str) bool {
-    return c.eq(parent, child) or (std.mem.startsWith(u8, child, parent) and
-        (parent.len == 1 or child[parent.len] == '/'));
-}
-
-// Resolve existing ancestors as well, so a symlink into the source cannot
-// redirect initial registration into the very directory being adopted.
-fn canonical(app: c.App, path: Str) !Str {
-    var prefix = path;
-    while (true) {
-        const actual = Dir.cwd().realPathFileAlloc(app.io, prefix, app.alloc) catch |err| switch (err) {
-            error.FileNotFound => {
-                prefix = std.fs.path.dirname(prefix) orelse return err;
-                continue;
-            },
-            else => return err,
-        };
-        const tail = std.mem.trimStart(u8, path[prefix.len..], "/");
-        return std.fs.path.resolveAlloc(app.alloc, &.{ actual, tail });
-    }
-}
-
-fn checkPaths(app: c.App, source: Str) !void {
-    const root = try canonical(app, app.root);
-    const global_path = try std.zig.resolveGlobalCacheDir(app.alloc, app.env);
-    const global = try canonical(app, if (std.fs.path.isAbsolute(global_path)) global_path else try app.join(&.{ try std.process.currentPathAlloc(app.io, app.alloc), global_path }));
-    if (contains(source, root) or contains(root, source) or
-        contains(source, global) or contains(global, source) or
-        contains(root, global) or contains(global, root)) return error.OverlappingCaches;
-}
-
 // A native build may create a new manifest after the existing files are
 // locked. Check directory identities and change times again before moving.
 const Stamp = struct {
@@ -152,7 +121,7 @@ fn migrate(app: c.App, compiler: Str, direction: Direction, apply: bool, path: S
     };
     if (build.kind != .file) return error.ExpectedProject;
     const source = try app.join(&.{ base, native });
-    try checkPaths(app, source);
+    try @import("cache_paths.zig").check(app, source, &.{});
     const desc = try store.describe(app, compiler, base);
     const key = store.keyFor(desc);
     if (plan) |expected| {

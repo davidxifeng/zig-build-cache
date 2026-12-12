@@ -258,6 +258,7 @@ fn checkHeadroom(io: std.Io, o: Dir) !void {
 }
 
 pub fn collect(app: c.App, opts: global.Options) !void {
+    try @import("cache_paths.zig").check(app, null, &.{});
     const cache = try global.open(app) orelse return;
     const io = app.io;
     defer cache.root.close(io);

@@ -2,6 +2,7 @@ const std = @import("std");
 const c = @import("common.zig");
 const objects = @import("objects.zig");
 const store = @import("store.zig");
+const cache_paths = @import("cache_paths.zig");
 const manifest = @import("manifest.zig");
 const history = @import("history.zig");
 const usage = @import("usage.zig");
@@ -14,9 +15,9 @@ const disk = @import("disk.zig");
 const gc = @import("gc.zig");
 const schedule = @import("schedule.zig");
 const Str = c.Str;
-const version = "0.11.0";
+const version = "0.11.1";
 const help =
-    \\zig-cache 0.11.0  |  Manage local Zig build caches
+    \\zig-cache 0.11.1  |  Manage local Zig build caches
     \\
     \\  zig-cache build [args...]        Build with a managed cache
     \\  zig-cache trace [step] [-D...]   Build and record generated outputs
@@ -60,6 +61,7 @@ fn invoke(app: c.App, args: []const Str, tracing: bool) !u8 {
     if (!tracing and (!manages(args) or app.env.get("ZIG_LOCAL_CACHE_DIR") != null)) {
         return std.process.replace(app.io, .{ .argv = argv });
     }
+    try cache_paths.check(app, null, args);
     const policy = try schedule.Policy.read(app);
     _ = try app.limit();
     _ = try disk.reserve(app);
@@ -162,6 +164,7 @@ fn command(app: c.App, args: []const Str) !u8 {
         try gc.run(app, .stats, "", false);
         if (args.len == 2) try global.report(app);
     } else if (c.eq(args[0], "doctor") and args.len == 1) {
+        try cache_paths.check(app, null, &.{});
         const ver = try app.version();
         try app.print("zig-cache {s}\nZig {s} ({s})\nManaged root: {s}\nBudget: {d} MiB\nGenerations: {d}\nWorktree sharing: {s}\nObject analysis: {s}\n", .{
             version,
@@ -203,6 +206,7 @@ pub fn main(init: std.process.Init) u8 {
     const code = run(init, &writer.interface) catch |err| {
         const message = switch (err) {
             error.InvalidShell => "use init bash or init zsh",
+            error.AmbiguousCachePath => "use a cache path without '..' after a missing directory",
             error.InvalidAutoGc => "ZCACHE_AUTO_GC must be auto, always or off",
             error.InvalidTraceArguments => "use trace [non-interactive step] [-D...], use build for run or other flags",
             error.UnmanagedTrace => "trace requires a managed cache, unset ZIG_LOCAL_CACHE_DIR",
@@ -243,6 +247,7 @@ test "explicit cache settings win but program arguments are opaque" {
 
 test {
     _ = @import("global_payload.zig");
+    _ = cache_paths;
     _ = global_objects;
     _ = global;
     _ = zir_gc;

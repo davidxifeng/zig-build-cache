@@ -140,6 +140,44 @@ exit "${STATUS:-0}"
         self.assertFalse((repo / ".zig-cache").exists())
         self.assertFalse(cold.exists())
 
+    def test_cache_boundaries_prevent_managed_eviction_of_global_packages(self):
+        local = self.register("project")
+        global_root = local / "global"
+        package = global_root / "p" / "download"
+        package.parent.mkdir(parents=True)
+        package.write_bytes(b"preserve")
+        age(local.parent, 8 * DAY)
+        alias = self.base / "via-link"
+        alias.symlink_to(global_root)
+        for path in [global_root, alias, alias / "missing", global_root.relative_to(self.base),
+                     self.store.parent, self.store]:
+            env = {"ZIG_GLOBAL_CACHE_DIR": str(path)}
+            for args in [("gc", "--apply"), ("gc", "--explain"), ("global", "gc", "--apply"),
+                         ("global", "gc", "--objects", "--apply"), ("doctor",), ("build",)]:
+                output = self.cli(*args, status=1, **env)
+                self.assertIn("must be separate", output)
+            self.assertEqual(package.read_bytes(), b"preserve")
+        self.assertFalse((global_root / "missing").exists())
+        self.assertIn("Managed caches: 1", self.cli("stats", ZIG_GLOBAL_CACHE_DIR=str(alias)))
+
+    def test_uncreated_and_overridden_global_cache_boundaries(self):
+        alias = self.base / "alias"
+        self.store.parent.mkdir()
+        alias.symlink_to(self.store.parent)
+        nested = alias / "v1" / "global"
+        ambiguous = self.base / "missing" / ".." / "alias" / "v1" / "global"
+        self.cli("build", "--global-cache-dir", str(ambiguous), status=1)
+        for options in [["--global-cache-dir", str(nested)], [f"--global-cache-dir={nested}"]]:
+            self.assertIn("must be separate", self.cli("build", *options, status=1))
+        self.cli("build", ZCACHE_HOME=str(alias / "cache"),
+                 ZIG_GLOBAL_CACHE_DIR=str(self.store.parent), status=1)
+        self.assertFalse(self.store.exists())
+        self.assertFalse((alias / "cache").exists())
+        sibling = self.store.parent / "v1-global"
+        self.assertIn(str(self.store), self.cli("build", "--global-cache-dir", str(sibling)))
+        self.assertIn(str(self.store), self.cli("build", "run", "--", "--global-cache-dir", str(nested)))
+        self.assertFalse(nested.exists())
+
     def test_project_identity_and_parallel_registration(self):
         (self.base / "build.zig").touch()
         child = self.base / "sub"

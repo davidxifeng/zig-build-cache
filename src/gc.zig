@@ -269,6 +269,7 @@ const Sweep = struct {
 };
 
 pub fn run(app: c.App, mode: Mode, compiler: Str, explain: bool) !void {
+    if (mode != .stats) try @import("cache_paths.zig").check(app, null, &.{});
     _ = try app.generations();
     const limit = try app.limit();
     const minimum = try disk.reserve(app);

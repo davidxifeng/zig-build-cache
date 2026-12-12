@@ -146,6 +146,7 @@ const Scan = struct {
 };
 
 pub fn run(app: c.App, opts: global.Options) !void {
+    try @import("cache_paths.zig").check(app, null, &.{});
     const cache = try global.open(app) orelse return;
     const io = app.io;
     const root = cache.root;

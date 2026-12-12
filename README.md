@@ -248,6 +248,8 @@ The key includes the Zig version and the project directory. The wrapper looks fo
 
 Use a private cache root and trusted projects. Locks coordinate this wrapper's processes only. Avoid pointing unrelated tools at the managed directory. Use plain Zig for custom builds that depend on a fixed `.zig-cache` path. The wrapper runs the real build, including any build scripts.
 
+**Keep the managed store and Zig global cache separate.** Neither directory should contain the other. Doctor, managed builds, adoption and GC check resolved paths, including existing symlinks and compiler overrides such as `--global-cache-dir`. Avoid `..` after a missing directory. If the paths overlap, check `ZCACHE_HOME`, `ZIG_GLOBAL_CACHE_DIR` and `XDG_CACHE_HOME`. Read-only `stats` and `global` remain available.
+
 ## Development
 
 ```sh
