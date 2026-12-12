@@ -6,23 +6,27 @@ const manifest = @import("manifest.zig");
 const history = @import("history.zig");
 const usage = @import("usage.zig");
 const trace = @import("trace.zig");
+const global = @import("global.zig");
+const disk = @import("disk.zig");
 const gc = @import("gc.zig");
 const Str = c.Str;
-const version = "0.3.0";
+const version = "0.4.0";
 const help =
-    \\zig-cache 0.3.0  |  Manage local Zig build caches
+    \\zig-cache 0.4.0  |  Manage local Zig build caches
     \\
     \\  zig-cache build [args...]        Build with a managed cache
     \\  zig-cache trace [step] [-D...]   Build and record generated outputs
     \\  zig-cache zig <command> ...      Forward any Zig invocation (for aliases)
     \\  zig-cache inspect [paths...]     Find existing .zig-cache trees, read only
-    \\  zig-cache stats                  List managed projects and logical sizes
+    \\  zig-cache stats [--global]       Rank managed projects by size and share
+    \\  zig-cache global                 Analyze Zig's global cache, read only
     \\  zig-cache gc [--explain] [--apply]  Preview or apply eviction
     \\  zig-cache doctor                 Show compiler and cache configuration
     \\  zig-cache --version              Print wrapper version
     \\
     \\Also wraps test, run, build-exe, build-lib, build-obj and test-obj.
-    \\ZCACHE_MAX_MIB=2048  ZCACHE_WORKTREES=0  ZCACHE_HOME=~/.cache/zig-managed
+    \\ZCACHE_MAX_MIB=2048  ZCACHE_MIN_FREE_MIB=0  ZCACHE_WORKTREES=0
+    \\ZCACHE_HOME=~/.cache/zig-managed
     \\
 ;
 
@@ -47,6 +51,7 @@ fn invoke(app: c.App, args: []const Str, tracing: bool) !u8 {
         return std.process.replace(app.io, .{ .argv = argv });
     }
     _ = try app.limit();
+    _ = try disk.reserve(app);
     _ = try app.generations();
     const compiler = try app.version();
     if (tracing and !manifest.supported(compiler)) return error.UnsupportedTrace;
@@ -108,8 +113,13 @@ fn command(app: c.App, args: []const Str) !u8 {
             } else return error.InvalidGcArguments;
         }
         try gc.run(app, if (apply) .apply else .preview, try app.version(), explain);
-    } else if (c.eq(args[0], "stats") and args.len == 1) {
+    } else if (c.eq(args[0], "global")) {
+        if (args.len != 1) return error.InvalidGlobalArguments;
+        try global.report(app);
+    } else if (c.eq(args[0], "stats")) {
+        if (args.len > 2 or (args.len == 2 and !c.eq(args[1], "--global"))) return error.InvalidArguments;
         try gc.run(app, .stats, "", false);
+        if (args.len == 2) try global.report(app);
     } else if (c.eq(args[0], "doctor") and args.len == 1) {
         const ver = try app.version();
         try app.print("zig-cache {s}\nZig {s} ({s})\nManaged root: {s}\nBudget: {d} MiB\nGenerations: {d}\nWorktree sharing: {s}\nObject analysis: {s}\n", .{
@@ -122,10 +132,12 @@ fn command(app: c.App, args: []const Str) !u8 {
             if (c.eq(app.env.get("ZCACHE_WORKTREES") orelse "0", "1")) "on" else "off",
             if (manifest.supported(ver)) "enabled" else "unsupported",
         });
+        try disk.Space.measure(app, try disk.reserve(app)).report(app);
+        try app.print("Global cache (read only): {s}\n", .{try std.zig.resolveGlobalCacheDir(app.alloc, app.env)});
         if (app.env.get("ZIG_LOCAL_CACHE_DIR") != null) try app.print("ZIG_LOCAL_CACHE_DIR is set. Managed builds are bypassed.\n", .{});
     } else if (c.eq(args[0], "--version") and args.len == 1) {
         try app.print("zig-cache {s}\n", .{version});
-    } else if (c.eq(args[0], "stats") or c.eq(args[0], "doctor")) {
+    } else if (c.eq(args[0], "doctor")) {
         return error.InvalidArguments;
     } else return invoke(app, args, false);
     return 0;
@@ -151,6 +163,8 @@ pub fn main(init: std.process.Init) u8 {
             error.InvalidTraceArguments => "use trace [non-interactive step] [-D...], use build for run or other flags",
             error.UnmanagedTrace => "trace requires a managed cache, unset ZIG_LOCAL_CACHE_DIR",
             error.UnsupportedTrace => "trace requires Zig " ++ @import("builtin").zig_version_string,
+            error.InvalidReserve => "ZCACHE_MIN_FREE_MIB must be a nonnegative integer in MiB",
+            error.InvalidGlobalArguments => "global is read only and takes no arguments",
             error.InvalidBudget => "InvalidBudget: ZCACHE_MAX_MIB must be a positive integer",
             error.InvalidGcArguments => "InvalidGcArguments: use gc [--explain] [--apply]",
             error.InvalidGenerations => "ZCACHE_KEEP_GENERATIONS must be a positive integer",
@@ -175,6 +189,7 @@ test "explicit cache settings win but program arguments are opaque" {
 }
 
 test {
+    _ = disk;
     _ = usage;
     _ = trace;
     _ = manifest;

@@ -3,6 +3,7 @@
 //! recently used projects, even when their working set exceeds the budget.
 const std = @import("std");
 const c = @import("common.zig");
+const disk = @import("disk.zig");
 const store = @import("store.zig");
 const manifest = @import("manifest.zig");
 const usage = @import("usage.zig");
@@ -16,6 +17,11 @@ const Entry = struct {
     info: store.Info,
     bytes: u64,
     trace: ?usage.Summary = null,
+    fn largest(_: void, a: Entry, b: Entry) bool {
+        if (a.bytes == b.bytes) return older({}, a, b);
+        return a.bytes > b.bytes;
+    }
+
     fn older(_: void, a: Entry, b: Entry) bool {
         if (a.info.used.nanoseconds == b.info.used.nanoseconds) return std.mem.lessThan(u8, &a.key, &b.key);
         return a.info.used.nanoseconds < b.info.used.nanoseconds;
@@ -29,9 +35,20 @@ const Sweep = struct {
     root: Dir,
     now: i64,
     limit: u64,
+    shortfall: u64,
     total: u64 = 0,
     removed: u64 = 0,
     busy: usize = 0,
+
+    // Both targets are satisfied by the same removals. Do not add the
+    // shortfall to the amount already required by the size budget.
+    fn needsSpace(self: *const Sweep) bool {
+        return self.total > self.limit or self.removed < self.shortfall;
+    }
+
+    fn pressureReason(self: *const Sweep) Str {
+        return if (self.total > self.limit) "over budget" else "low disk space";
+    }
 
     fn inventory(self: *Sweep) ![]Entry {
         const app = self.app;
@@ -58,7 +75,9 @@ const Sweep = struct {
             try result.append(app.alloc, .{ .key = key, .info = info, .bytes = bytes, .trace = trace });
             self.total += bytes;
         }
-        std.mem.sort(Entry, result.items, {}, Entry.older);
+        if (self.mode == .stats) {
+            std.mem.sort(Entry, result.items, {}, Entry.largest);
+        } else std.mem.sort(Entry, result.items, {}, Entry.older);
         return result.items;
     }
 
@@ -115,12 +134,12 @@ const Sweep = struct {
         for (plan.items) |obj| {
             const expired = self.now - obj.since() >= c.day;
             const pressure = obj.last_seen != null and plan.tracked > traces.budget();
-            if (!expired and !pressure and self.total <= self.limit) {
+            if (!expired and !pressure and !self.needsSpace()) {
                 if (self.explain) try app.print("  Keep {s}  replaced less than 24h ago, within budget\n", .{&obj.key});
                 continue;
             }
             if (self.explain) try app.print("  Generation {d} of {s}  {s}\n", .{
-                obj.proof.generation, &obj.proof.input, if (expired) "superseded for 24h" else if (pressure) "over trace budget" else "over budget",
+                obj.proof.generation, &obj.proof.input, if (expired) "superseded for 24h" else if (pressure) "over trace budget" else self.pressureReason(),
             });
             try self.remove(o, &obj.key, obj.bytes, entry.info.label);
             entry.bytes -|= obj.bytes;
@@ -143,22 +162,32 @@ const Sweep = struct {
                 return;
             }
         }
-        if (self.explain) try self.app.print("  Whole cache: {s}\n", .{
-            if (self.now - entry.info.used.toSeconds() >= 7 * c.day) "idle for 7 days" else "over budget, least recently used",
-        });
+        if (self.explain) {
+            if (self.now - entry.info.used.toSeconds() >= 7 * c.day) {
+                try self.app.print("  Whole cache: idle for 7 days\n", .{});
+            } else try self.app.print("  Whole cache: {s}, least recently used\n", .{self.pressureReason()});
+        }
         try self.remove(dir, "local", entry.bytes, entry.info.label);
     }
 
     fn sweep(self: *Sweep, compiler: Str) !void {
         const entries = try self.inventory();
         if (self.mode == .stats) {
+            var recent: u64 = 0;
+            var versions: std.StringHashMapUnmanaged(void) = .empty;
             for (entries) |entry| {
+                try versions.put(self.app.alloc, entry.info.version, {});
+                if (self.now - entry.info.used.toSeconds() < c.day) recent += entry.bytes;
+                const share = c.percent(entry.bytes, self.total);
                 const idle = @divTrunc(@max(0, self.now - entry.info.used.toSeconds()), c.hour);
-                try self.app.print("{d:>9.1} MiB  {d}h idle  Zig {s}  {s}\n", .{
-                    c.sizeMiB(entry.bytes), idle, entry.info.version, entry.info.label,
+                try self.app.print("{d:>9.1} MiB  {d:>5.1}%  {d}h idle  Zig {s}  {s}\n", .{
+                    c.sizeMiB(entry.bytes), share, idle, entry.info.version, entry.info.label,
                 });
                 if (entry.trace) |t| try t.report(self.app) else try self.app.print("  Invalid trace data\n", .{});
             }
+            try self.app.print("Managed caches: {d}. Zig versions: {d}. Used within 24h: {d:.1} MiB. Idle 24h or more: {d:.1} MiB.\n", .{
+                entries.len, versions.count(), c.sizeMiB(recent), c.sizeMiB(self.total - recent),
+            });
         } else {
             for (entries) |*entry| {
                 if (self.explain) try self.app.print("Project {s}  Zig {s}\n", .{ entry.info.label, entry.info.version });
@@ -170,7 +199,7 @@ const Sweep = struct {
                 } else if (self.explain) try self.app.print("  Skip object analysis: compiler mismatch\n", .{});
             }
             for (entries) |entry| {
-                if (self.total <= self.limit) break;
+                if (!self.needsSpace()) break;
                 if (entry.bytes == 0) continue;
                 if (self.now - entry.info.used.toSeconds() >= c.hour) {
                     try self.evict(entry);
@@ -193,6 +222,12 @@ const Sweep = struct {
 pub fn run(app: c.App, mode: Mode, compiler: Str, explain: bool) !void {
     _ = try app.generations();
     const limit = try app.limit();
+    const minimum = try disk.reserve(app);
+    const space = if (mode != .stats and !explain and minimum == 0)
+        disk.Space{ .minimum = 0, .free = null }
+    else
+        disk.Space.measure(app, minimum);
+    if (mode == .stats or explain or (mode != .automatic and minimum > 0)) try space.report(app);
     const root = Dir.cwd().openDir(app.io, app.root, c.open_options) catch |err| switch (err) {
         error.FileNotFound => return app.print("No managed caches in {s}.\n", .{app.root}),
         else => return err,
@@ -208,11 +243,18 @@ pub fn run(app: c.App, mode: Mode, compiler: Str, explain: bool) !void {
         if (root.statFile(app.io, stamp, .{ .follow_symlinks = false })) |st| {
             if (st.kind != .file or st.nlink != 1) return error.InvalidTimestampFile;
             const age = now - st.mtime.toSeconds();
-            if (age >= 0 and age < c.hour) return;
+            const cooldown: i64 = if (space.shortfall() > 0) 300 else c.hour;
+            if (age >= 0 and age < cooldown) return;
         } else |err| if (err != error.FileNotFound) return err;
     }
-    var collector = Sweep{ .app = app, .mode = mode, .explain = explain, .root = root, .now = now, .limit = limit };
+    var collector = Sweep{ .app = app, .mode = mode, .explain = explain, .root = root, .now = now, .limit = limit, .shortfall = space.shortfall() };
     try collector.sweep(compiler);
+    if (mode == .preview and space.shortfall() > collector.removed)
+        try app.print("Estimated remaining shortfall: {d:.1} MiB. Protected caches retained.\n", .{c.sizeMiB(space.shortfall() - collector.removed)});
+    if (mode == .apply and space.shortfall() > 0) {
+        try app.print("After GC. ", .{});
+        try disk.Space.measure(app, minimum).report(app);
+    }
     if (mode == .automatic) {
         root.deleteFile(app.io, stamp) catch |err| if (err != error.FileNotFound) return err;
         const file = try root.createFile(app.io, stamp, .{ .exclusive = true });

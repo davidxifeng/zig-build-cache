@@ -53,6 +53,23 @@ pub const Snapshot = struct {
     }
 
     pub fn read(app: c.App, cache: c.Dir) !Snapshot {
+        return scan(app, cache, null);
+    }
+
+    // Only the read-only inspector may use a partial result. Do not expose
+    // the input/output map as a snapshot suitable for history or GC.
+    pub const Inspection = struct {
+        live: std.AutoHashMapUnmanaged(Hash, void),
+        empty: usize,
+    };
+
+    pub fn inspect(app: c.App, cache: c.Dir) !Inspection {
+        var empty: usize = 0;
+        const snapshot = try scan(app, cache, &empty);
+        return .{ .live = snapshot.live, .empty = empty };
+    }
+
+    fn scan(app: c.App, cache: c.Dir, empty: ?*usize) !Snapshot {
         const h = try cache.openDir(app.io, "h", c.open_options);
         defer h.close(app.io);
         var snapshot: Snapshot = .{};
@@ -71,6 +88,11 @@ pub const Snapshot = struct {
             defer file.close(app.io);
             const st = try file.stat(app.io);
             if (st.kind != .file or st.size > 32 * c.mib) return error.InvalidManifest;
+            if (st.size == 0) {
+                const skipped = empty orelse return error.IncompleteManifest;
+                skipped.* += 1;
+                continue;
+            }
             try buffer.resize(app.alloc, @intCast(st.size));
             if (try file.readPositionalAll(app.io, buffer.items, 0) != st.size) return error.IncompleteManifest;
             try snapshot.parse(app.alloc, entry.name[0..32].*, buffer.items);

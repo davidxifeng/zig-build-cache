@@ -23,6 +23,11 @@ pub fn sizeMiB(bytes: u64) f64 {
     return @as(f64, @floatFromInt(bytes)) / mib;
 }
 
+pub fn percent(bytes: u64, total: u64) f64 {
+    if (total == 0) return 0;
+    return 100 * @as(f64, @floatFromInt(bytes)) / @as(f64, @floatFromInt(total));
+}
+
 pub const App = struct {
     io: std.Io,
     alloc: std.mem.Allocator,

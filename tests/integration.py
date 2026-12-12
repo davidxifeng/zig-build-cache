@@ -163,6 +163,117 @@ esac
         self.assertFalse(self.store.exists())
         self.assertTrue((self.base / "native/.zig-cache/data").exists())
 
+    def test_global_inventory_is_read_only_and_separate(self):
+        root = self.base / 'global "cache"'
+        env = {"ZIG_GLOBAL_CACHE_DIR": str(root)}
+        self.assertIn("does not exist", self.cli("global", **env))
+        self.assertFalse(root.exists())
+        for sub, size in [("o/obj", 2), ("p", 1), ("unknown", 3)]:
+            directory = root / sub
+            directory.mkdir(parents=True)
+            with (directory / "file").open("wb") as f:
+                f.truncate(size * 1024**2)
+        age(root / "p/file", 40 * DAY)
+        (root / "tmp").symlink_to(root / "unknown")
+        (root / "o/link").symlink_to(root / "p/file")
+        def snapshot():
+            return {p: (p.lstat().st_size, p.lstat().st_mtime_ns) for p in root.rglob("*")}
+        before = snapshot()
+        output = self.cli("stats", "--global", **env)
+        self.assertIn(str(root), output)
+        self.assertRegex(output, r"6\.00 MiB\s+3\s+1\.00 MiB\s+Global total")
+        self.assertRegex(output, r"1\.00 MiB\s+1\s+1\.00 MiB\s+p/.*protected")
+        self.assertIn("other files", output)
+        self.assertFalse(self.store.exists())
+        self.assertIn("read only", self.cli("global", "--apply", status=1, **env))
+        self.cli("stats", "--global", "--apply", status=1, **env)
+        local = self.register("demo")
+        (local / "build").write_bytes(b"test")
+        age(local.parent, 8 * DAY)
+        self.assertIn("Managed: 0.0 MiB", self.cli("stats", "--global", **env))
+        self.cli("gc", "--apply", **env)
+        self.assertFalse(local.exists())
+        self.assertEqual(before, snapshot())
+        self.env.pop("ZIG_GLOBAL_CACHE_DIR", None)
+        xdg = self.base / "xdg"
+        self.assertIn(str(xdg / "zig"), self.cli("global", XDG_CACHE_HOME=str(xdg)))
+        self.assertFalse(xdg.exists())
+
+    def test_stats_rank_and_coverage(self):
+        small, large = [self.register(n) for n in ("smaller", "larger")]
+        for local, mb in ((small, 1), (large, 3)):
+            with (local / "data").open("wb") as f:
+                f.truncate(mb * 1024**2)
+        age(small.parent, 2 * DAY)
+        output = self.cli("stats")
+        self.assertIn("75.0%", output)
+        self.assertLess(output.index("/larger"), output.index("/smaller"))
+        self.assertIn("Managed caches: 2. Zig versions: 1", output)
+        self.assertIn("Used within 24h: 3.0 MiB. Idle 24h or more: 1.0 MiB", output)
+        self.assertIn("reserve off", output)
+
+    def test_disk_reserve_respects_locks_and_recent_use(self):
+        high = {"ZCACHE_MIN_FREE_MIB": "1073741824"}
+        for bad in ("-1", "0.5", "", "18446744073709551615"):
+            self.assertIn("ZCACHE_MIN_FREE_MIB", self.cli("build", status=1, ZCACHE_MIN_FREE_MIB=bad))
+        self.assertFalse(self.store.exists())
+        self.assertIn("MiB available", self.cli("doctor", **high))
+        self.assertFalse(self.store.exists())
+        cold, locked, recent = [self.register(n) for n in ("cold", "locked", "recent")]
+        for local in (cold, locked, recent):
+            (local / "data").write_text("payload")
+        for local in (cold, locked):
+            age(local.parent, 2 * DAY)
+        self.assertNotIn("Would remove", self.cli("gc", "--explain"))
+        fd = os.open(locked.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            preview = self.cli("gc", "--explain", **high)
+            self.assertIn("low disk space", preview)
+            self.assertIn("Estimated remaining shortfall", preview)
+            self.assertIn("Would remove", preview)
+            self.assertTrue(cold.exists())
+            result = self.cli("gc", "--apply", **high)
+            self.assertIn("After GC. Managed volume", result)
+            self.assertFalse(cold.exists())
+            self.assertTrue(locked.exists() and recent.exists())
+        finally:
+            os.close(fd)
+
+    def test_pressure_shortens_only_the_successful_build_cooldown(self):
+        cold, recent = [self.register(n) for n in ("cold", "recent")]
+        (cold / "data").write_text("old")
+        age(cold.parent, 2 * DAY)
+        self.env["ZCACHE_MIN_FREE_MIB"] = "1073741824"
+        self.register("recent")
+        self.assertTrue(cold.exists())
+        age(self.store / ".last-gc", 600)
+        self.cli("build", cwd=self.base / "recent", STATUS="23", status=23)
+        self.assertTrue(cold.exists())
+        self.register("recent")
+        self.assertFalse(cold.exists())
+        self.assertTrue(recent.exists())
+
+    def test_partial_inspection_never_weakens_gc(self):
+        local = self.register("project")
+        (local / "h").mkdir()
+        # A binary manifest with no inputs, and an interrupted second write.
+        (local / "h" / ("a" * 32)).write_bytes(b"\0")
+        (local / "h" / ("b" * 32)).touch()
+        for name, mb in (("a", 2), ("c", 1)):
+            obj = local / "o" / (name * 32)
+            obj.mkdir(parents=True)
+            with (obj / "artifact").open("wb") as f:
+                f.truncate(mb * 1024**2)
+        self.assertIn("IncompleteManifest", self.cli("gc", "--apply", ZCACHE_MAX_MIB="1"))
+        cache = self.base / "project/.zig-cache"
+        local.rename(cache)
+        out = self.cli("inspect", "project", str(cache), "project/.zig-cache")
+        self.assertIn("1 cache, 3.0 MiB total", out)
+        self.assertIn("2.0 MiB referenced, 1.0 MiB unknown", out)
+        self.assertNotIn("unreferenced", out)
+        self.assertIn("100.0%", out)
+
     def test_trace_requires_managed_noninteractive_build(self):
         for args in (("run",), ("--watch",), ("test", "install"), ("--cache-dir", "tmp")):
             self.assertIn("use trace", self.cli("trace", *args, status=1))
@@ -236,6 +347,7 @@ esac
         for key in (first, third, fourth):
             self.assertTrue((local / "o" / key).exists())
         age(local.parent, 7200)
+        self.assertIn("traced within 24h", self.cli("gc", "--explain", real=True, ZCACHE_MIN_FREE_MIB="1073741824"))
         self.cli("gc", "--apply", real=True, ZCACHE_MAX_MIB="1")
         self.assertTrue((local / "o" / first).exists())
         # Expire all observations. Ordinary generation and project rules resume.

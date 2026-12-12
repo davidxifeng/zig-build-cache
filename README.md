@@ -36,6 +36,29 @@ To keep typing `zig build` in an interactive Bash or Zsh session, use `alias zig
 
 **Existing caches stay in place.** Your first managed build starts with a fresh local cache and can temporarily use more space. Neither inspection nor collection deletes a project's existing `.zig-cache`, Zig's global cache, package sources, or installed outputs. Tests using `std.testing.tmpDir` can still create an empty `.zig-cache/tmp`.
 
+## Find the largest caches
+
+```sh
+zig-cache inspect ~/work/apps ~/work/libs
+zig-cache stats --global
+zig-cache global
+```
+
+- `inspect` ranks existing `.zig-cache` directories by logical size and share. Overlapping roots count each canonical cache path once. If some manifests are empty, only references confirmed by readable manifests are reported. Remaining bytes are marked unknown. Object pruning still requires complete manifests.
+- `stats` ranks registered caches and shows totals for projects used within 24 hours and those idle longer. Shares exclude busy caches. Worktrees sharing a cache count once. Different Zig versions have separate caches.
+- `global` inventories Zig's shared cache by directory, file count, logical bytes and bytes last modified at least 30 days ago. It follows Zig's environment lookup (`ZIG_GLOBAL_CACHE_DIR`, then `XDG_CACHE_HOME/zig`, then `~/.cache/zig` on macOS and Linux). It skips symlinks and leaves missing directories absent. Age cannot tell you which files Zig will need again. All groups, including package downloads in `p/`, stay outside GC. `stats --global` runs both reports separately.
+
+### Reserve free disk space
+
+```sh
+ZCACHE_MIN_FREE_MIB=4096 zig-cache gc --explain
+ZCACHE_MIN_FREE_MIB=4096 zig-cache gc --apply
+```
+
+The optional reserve applies to the filesystem containing the managed cache. For example, a 4 GiB reserve with 3 GiB available requests 1 GiB of cleanup. The same removals also count toward the managed size limit. To enable the reserve on successful builds, export `ZCACHE_MIN_FREE_MIB` in your shell.
+
+The tool reads available space with `/bin/df -Pk`. If the reading is unavailable, only the ordinary policy applies. When below the reserve, the automatic cooldown falls from one hour to five minutes. Eligible older generations go first, followed by whole idle caches in least-recently-used order. Recent traces, active builds and the one-hour project protection still apply. The reserve is a soft target. Preview estimates use logical bytes, and `--apply` measures free space again after a low-space sweep.
+
 ## Measure outputs with trace
 
 Use `trace` in place of `build` for a non-interactive step when you want a per-project budget.
@@ -58,14 +81,14 @@ A successful trace lists the distinct local `o/<hash>` directories reported by Z
 ## What gets collected
 
 - The wrapper sets [Zig's local cache directory](https://ziglang.org/documentation/master/build.html) for the child process. It handles `build`, `test`, `run`, `build-exe`, `build-lib`, `build-obj`, and `test-obj`. Explicit `--cache-dir` or `ZIG_LOCAL_CACHE_DIR` bypass management. Arguments after `--` are passed to the program.
-- A successful managed invocation triggers a sweep at most once an hour. There is no timer when idle. A failed build keeps its exit status. Manual `gc` previews the policy even during the cooldown.
+- By default a successful managed invocation triggers a sweep at most once an hour. There is no timer when idle. A failed build keeps its exit status. Manual `gc` previews the policy even during the cooldown.
 - After a successful build, the last builder to obtain an exclusive lock reads the binary manifests in `h/` using `std.Build.Cache`. It records each input hash and its observed output in `local/.zig-cache-history-v1` with a checksum and atomic replacement. A cache hit does not create a new generation. The tool never calls `zig cache-cat` during collection.
 - Object-level collection requires proof that the same input now maps to another existing output. It preserves current references, generated inputs, unknown objects, and by default the two most recent distinct generations per input, including the current one. Only ordinary files in flat object directories are eligible. After 24 hours from **observed replacement**, older generations can be removed. Over budget, they can go sooner.
 - Binary decoding requires the exact Zig version used to build the wrapper. Missing, locked or incomplete manifests, inconsistent history, and incompatible compilers cause the collector to skip object pruning. On upgrade from 0.1.0, history starts at the first successful snapshot. Older objects without history remain protected from individual deletion.
 - A managed cache idle for seven days expires as a whole, regardless of compiler version. If the total still exceeds the budget, entire idle caches are evicted in least-recently-used order. Projects used within the last hour are protected from whole-cache eviction. A small identity file stays behind for reuse.
 - Builds share a project lock. Collection skips busy projects and checks last use again under an exclusive lock. Sizes are logical file bytes. Busy caches, recently used projects, and live objects can leave the total above the **soft limit**. Reported bytes may differ from disk blocks freed.
 
-`inspect` searches recursively, skipping symlinks, other hidden directories, `target`, `zig-out`, `zig-pkg`, and `node_modules`. Its estimate covers flat object directories without observed references. This is not the amount eligible for GC, which also checks history. `stats` and `gc` operate only on registered caches.
+`inspect` searches recursively, skipping symlinks, other hidden directories, `target`, `zig-out`, `zig-pkg`, and `node_modules`. For complete scans it estimates flat object directories without observed references. GC also checks replacement history and only touches registered caches.
 
 ### Reading a decision
 
@@ -79,6 +102,7 @@ If a task produced A, then B, then C, `gc --explain` shows C as referenced and B
 | --- | --- | --- |
 | `ZCACHE_HOME` | `~/.cache/zig-managed` | Absolute private directory. Managed files live in `v1/<key>/local`. |
 | `ZCACHE_MAX_MIB` | `2048` | Positive integer budget across managed local caches. |
+| `ZCACHE_MIN_FREE_MIB` | `0` | Free-space target in MiB. Zero disables disk pressure. |
 | `ZCACHE_KEEP_GENERATIONS` | `2` | Positive generation count per input, including the current output. |
 | `ZCACHE_WORKTREES` | `0` | Set to `1` to share across trusted Git worktrees. |
 | `ZCACHE_ZIG` | `zig` on PATH | Absolute path to a specific compiler. |
