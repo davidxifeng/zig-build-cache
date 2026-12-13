@@ -683,10 +683,14 @@ exit "${STATUS:-0}"
         self.assertFalse(self.store.exists())
 
     def test_real_adopt_and_restore_preserve_warm_build(self):
+        root = self.use_default_layout()
+        # Isolate the local cache move. Native Zig otherwise uses a different
+        # global cache, which can invalidate the build even before adoption.
+        native_env = {**self.env, "ZIG_GLOBAL_CACHE_DIR": str(root / "global")}
         repo = self.base / "warm"
         repo.mkdir()
         def zig(*args):
-            cmd = subprocess.run(["zig", *args], cwd=repo, env=self.env,
+            cmd = subprocess.run(["zig", *args], cwd=repo, env=native_env,
                                  capture_output=True, check=True, text=True, timeout=180)
             return cmd.stdout + cmd.stderr
         zig("init")
