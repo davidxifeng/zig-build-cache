@@ -14,16 +14,16 @@ pub const Object = struct {
     bytes: u64,
     proof: history.Proof,
     last_seen: ?i64,
-    pressure_only: bool,
 
     pub fn since(self: Object) i64 {
         return @max(self.proof.replaced, self.last_seen orelse 0);
     }
 
     fn older(_: void, a: Object, b: Object) bool {
-        if (a.pressure_only != b.pressure_only) return !a.pressure_only;
-        if (a.since() == b.since()) return std.mem.lessThan(u8, &a.key, &b.key);
-        return a.since() < b.since();
+        if (a.since() != b.since()) return a.since() < b.since();
+        // Several replacements can have the same second-resolution timestamp.
+        if (a.proof.generation != b.proof.generation) return a.proof.generation > b.proof.generation;
+        return std.mem.lessThan(u8, &a.key, &b.key);
     }
 };
 
@@ -106,7 +106,6 @@ pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage,
             .bytes = bytes,
             .proof = proof,
             .last_seen = if (hit) |use| use.last else null,
-            .pressure_only = proof.generation <= ctx.normal_keep,
         });
     }
     std.mem.sort(Object, result.items, {}, Object.older);

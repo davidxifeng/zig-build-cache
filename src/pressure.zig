@@ -67,6 +67,19 @@ const Graph = struct {
         return !c.eq(&digest, &file.digest);
     }
 
+    // A run can declare other file inputs after its test executable. Accept
+    // absolute files and generated files, never another test or a directory.
+    // These paths still veto eviction of any objects they reference.
+    fn extraInput(flags: Cache.Manifest.File.Flags, path: c.Str) bool {
+        if (flags.is_directory or flags.metadata_only) return false;
+        const name = std.fs.path.basename(path);
+        if (name.len == 0 or c.eq(name, "test") or c.eq(name, ".") or c.eq(name, "..")) return false;
+        if (flags.prefix == 0) return std.fs.path.isAbsolute(path);
+        if (flags.prefix != 2 or path.len <= 35 or !c.eq(path[0..2], "o/") or
+            !c.isHash(path[2..34]) or path[34] != '/') return false;
+        return c.eq(name, path[35..]);
+    }
+
     fn read(self: *Graph, app: c.App, project: ?c.Dir, snap: *const manifest.Snapshot, locks: *const manifest.Locks) !void {
         const a = app.alloc;
         var buf: std.ArrayList(u8) = .empty;
@@ -77,11 +90,11 @@ const Graph = struct {
             const rec = entry.value_ptr.*;
             const output = snap.outputs.get(input) orelse return error.InvalidManifest;
             if ((try self.owners.fetchPut(a, output, input)) != null) try self.veto.put(a, output, {});
-            try self.veto.put(a, input, {});
             try buf.resize(a, @intCast(rec.stat.size));
             if (try rec.file.readPositionalAll(app.io, buf.items, 0) != rec.stat.size or
                 !c.sameStat(rec.stat, try rec.file.stat(app.io))) return error.SourceChanged;
             var pos: usize = 0;
+            var test_key: ?Hash = null;
             const File = Cache.Manifest.File;
             while (pos < buf.items.len - 1) {
                 const off: File.Offset = @fromBackingInt(@intCast(pos));
@@ -92,15 +105,15 @@ const Graph = struct {
                     if (!self.stale.contains(input) and try self.changed(app, dir, path, file))
                         try self.stale.put(a, input, {});
                 }
-                // Only an exact single-input run of o/<digest>/test can be
-                // invalidated together with the executable. Other users veto.
-                if (file.flags.prefix == 2 and !file.flags.is_directory and
-                    path.len == 39 and pos + 1 == buf.items.len and pos == File.sizeOf(path.len) and
+                if (file.flags.prefix == 2 and !file.flags.is_directory and !file.flags.metadata_only and
+                    path.len == 39 and pos == File.sizeOf(path.len) and
                     c.eq(path[0..2], "o/") and c.isHash(path[2..34]) and c.eq(path[34..], "/test"))
                 {
-                    const key = path[2..34].*;
-                    if ((try self.runs.fetchPut(a, key, input)) != null) try self.veto.put(a, key, {});
+                    test_key = path[2..34].*;
                     continue;
+                }
+                if (test_key) |key| {
+                    if (!extraInput(file.flags, path)) try self.veto.put(a, key, {});
                 }
                 var parts = std.mem.tokenizeScalar(u8, path, '/');
                 var under_o = false;
@@ -109,9 +122,30 @@ const Graph = struct {
                     under_o = c.eq(part, "o");
                 }
             }
+            if (test_key) |key| {
+                if ((try self.runs.fetchPut(a, key, input)) != null) try self.veto.put(a, key, {});
+            }
         }
     }
 };
+
+test "leaf test runs accept regular file inputs and reject ambiguous dependencies" {
+    const expect = std.testing.expect;
+    const object = "o/0123456789abcdef0123456789abcdef/";
+    var flags: Cache.Manifest.File.Flags = .{ .prefix = 2, .is_directory = false, .metadata_only = false };
+    try expect(Graph.extraInput(flags, object ++ "fixture.bin"));
+    try expect(!Graph.extraInput(flags, object ++ "test"));
+    try expect(!Graph.extraInput(flags, object ++ "../other"));
+    try expect(!Graph.extraInput(flags, "o/bad/fixture.bin"));
+    flags.prefix = 0;
+    try expect(Graph.extraInput(flags, "/project/fixture.json"));
+    try expect(!Graph.extraInput(flags, "fixture.json"));
+    flags.is_directory = true;
+    try expect(!Graph.extraInput(flags, "/project/fixture.json"));
+    flags.is_directory = false;
+    flags.metadata_only = true;
+    try expect(!Graph.extraInput(flags, "/project/fixture.json"));
+}
 
 fn adoptionTime(app: c.App, dir: c.Dir, local: c.Dir, key: Hash, label: c.Str) !?i128 {
     const origin = try index.read(app, dir, store.origin) orelse return null;
@@ -167,9 +201,6 @@ pub const Context = struct {
     key: Hash,
     label: c.Str,
     keep: usize,
-    // Idle projects may shed a superseded generation of the same input.
-    // Do not relax the evidence required to invalidate a different task.
-    normal_keep: usize,
 };
 
 pub const Plan = struct {
@@ -186,10 +217,10 @@ pub const Plan = struct {
         var times: std.StringHashMapUnmanaged(std.ArrayList(i128)) = .empty;
         var list: std.ArrayList(Candidate) = .empty;
         var iter = o.iterate();
-        while (try iter.next(app.io)) |entry| {
+        candidate: while (try iter.next(app.io)) |entry| {
             if (entry.kind != .directory or !c.isHash(entry.name)) continue;
             const hash = entry.name[0..32].*;
-            if (graph.veto.contains(hash) or proofs.protected.contains(hash)) continue;
+            if (snap.outputs.contains(hash) or graph.veto.contains(hash) or proofs.protected.contains(hash)) continue;
             const owner = graph.owners.get(hash);
             const run = graph.runs.get(hash);
             const proof = proofs.replaced.get(hash);
@@ -209,8 +240,13 @@ pub const Plan = struct {
             if (traces.seen.contains(hash)) continue;
             if (run) |consumer| {
                 const out = snap.outputs.get(consumer).?;
-                if (!c.eq(product.name, "test") or graph.veto.contains(out) or graph.runs.contains(out) or
-                    proofs.protected.contains(out) or traces.seen.contains(out) or !emptyLeaf(app, o, out)) continue;
+                if (!c.eq(product.name, "test") or snap.outputs.contains(out) or graph.owners.contains(consumer)) continue;
+                // Zig can use either the input or the discovered key as an
+                // output. Both must be leaves before invalidating this run.
+                for ([_]Hash{ consumer, out }) |key| {
+                    if (graph.veto.contains(key) or graph.runs.contains(key) or proofs.protected.contains(key) or
+                        traces.seen.contains(key) or !emptyLeaf(app, o, key)) continue :candidate;
+                }
             }
             const reason: Reason = if (proof) |replacement| blk: {
                 if (owner != null or replacement.shared) continue;
@@ -238,7 +274,7 @@ pub const Plan = struct {
         for (list.items) |item| {
             if (item.reason != .superseded_test) {
                 const recent = times.get(item.name) orelse continue;
-                const required = if (item.reason == .adopted_output) 1 else ctx.normal_keep;
+                const required = if (item.reason == .adopted_output) 1 else ctx.keep;
                 if (recent.items.len < required or recent.items[required - 1] <= item.time) continue;
             }
             list.items[n] = item;

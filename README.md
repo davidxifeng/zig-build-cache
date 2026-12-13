@@ -248,7 +248,9 @@ The default `ZCACHE_AUTO_GC=auto` runs only after successful managed builds. Pro
 
 - The first successful build triggers a full sweep. Another sweep is due one hour after the last automatic sweep.
 - In between, the next successful build after at least five minutes checks logical sizes across unlocked managed caches and any configured disk reserve. If the total exceeds `ZCACHE_MAX_MIB` or free space is below target, the collector reuses that inventory for an immediate sweep. Otherwise it skips manifest analysis and deletion, keeping the original hourly deadline.
-- Collection finishes before the command returns. `zig-cache stats` shows any excess over the soft budget and when or what the next automatic check will be. `zig-cache doctor` shows the mode. Neither command resets the schedule.
+- Collection finishes before the command returns. `zig-cache stats` shows the next scheduled check and the last automatic sweep, including elapsed time, logical MiB removed, sizes before and after, and the number of busy projects skipped. A sweep can finish without removing anything. `zig-cache doctor` shows the mode. Neither command resets the schedule.
+
+Starting in 0.15.0, `$ZCACHE_HOME/v1/.last-gc` stores the last 16 completed automatic sweeps as JSON Lines, oldest first. The default path is `~/.cache/zig/projects/v1/.last-gc`. Each line contains a Unix timestamp in seconds, logical byte counts, the budget and a count of busy projects excluded from the inventory. No project paths or build arguments are recorded. Manual GC and budget checks that skip the sweep leave this file unchanged. An older empty stamp still reports the time of the last sweep.
 
 ```sh
 export ZCACHE_MAX_MIB=2048           # 2 GiB shared soft budget
@@ -263,9 +265,9 @@ ZCACHE_AUTO_GC=off zig-cache build     # build and record history only
 
 - The wrapper sets [Zig's local cache directory](https://ziglang.org/documentation/master/build.html) for the child process. It handles `build`, `test`, `run`, `build-exe`, `build-lib`, `build-obj`, and `test-obj`. Explicit `--cache-dir` or `ZIG_LOCAL_CACHE_DIR` bypass management. Arguments after `--` are passed to the program.
 - After a successful build, the last builder to obtain an exclusive lock reads the binary manifests in `h/` using `std.Build.Cache`. It records each input hash and its observed output in `local/.zig-cache-history-v1` with a checksum and atomic replacement. A cache hit does not create a new generation. The tool never calls `zig cache-cat` during collection.
-- Ordinary generation pruning in `o/` requires proof that the same input now maps to another existing output. It preserves current references, generated inputs, unknown objects, and normally the two most recent distinct generations per input, including the current one. Only ordinary files in flat object directories are eligible. After 24 hours from **observed replacement**, older generations can be removed. Over budget, they can go sooner.
+- Ordinary pruning in `o/` protects the current output of each input hash by default. An older output becomes eligible only after the tool observes a replacement on disk. It preserves live references, generated inputs and unknown objects. Only flat directories containing ordinary files qualify. Set `ZCACHE_KEEP_GENERATIONS=2` to protect an extra generation during ordinary pruning.
 - Binary decoding requires the exact Zig version used to build the wrapper. Object pruning stops for the project if a recorded manifest is missing, a lock cannot be acquired, a nonempty manifest is malformed, all manifests are empty, or history is inconsistent. On upgrade from 0.1.0, history starts at the first successful snapshot. The pressure pass below describes the narrow exception for adopted files.
-- **Exceeding `ZCACHE_MAX_MIB` alone never deletes an entire project.** With the default settings, an hour of inactivity makes the previous generation eligible while the store is over budget or below its disk reserve. The current generation stays available for the next build. The collector stops reclaiming these backups once both targets are met. Set `ZCACHE_KEEP_GENERATIONS=2` explicitly to retain the previous generation even when idle.
+- **Exceeding `ZCACHE_MAX_MIB` alone never deletes an entire project.** Superseded outputs normally have a 24-hour grace period from observed replacement. When over budget or below the disk reserve, GC can reclaim them even in recently used projects. Reaching both targets ends early reclamation.
 - A managed cache idle for seven days expires as a whole, regardless of compiler version. A small identity file stays behind for reuse. A separate, optional [disk reserve](#reserve-free-disk-space) can trigger earlier eviction.
 - Builds share a project lock. Collection skips busy projects and checks last use again under an exclusive lock. Sizes are logical file bytes. Busy caches, recently used projects, and live objects can leave the total above the **soft limit**. Reported bytes may differ from disk blocks freed.
 
@@ -275,7 +277,7 @@ ZCACHE_AUTO_GC=off zig-cache build     # build and record history only
 
 Starting with 0.13.0, if ordinary collection leaves the store over budget or below the disk reserve, a second pass can reclaim old compiler outputs in an active checkout. It stops when both targets are met. This also works with a single project. Over budget, `stats` breaks down object bytes by reference, protection, older generation and missing history before reclamation. Use `gc --explain` for individual decisions.
 
-- A superseded test executable may have one remaining consumer. The collector can invalidate a single-input test run with no nonempty output or downstream users. Other dependencies veto removal.
+- An obsolete test executable can have one remaining consumer, a test run with no nonempty outputs or downstream users. The executable must be its first input. Additional file inputs may include generated objects and absolute file paths. GC invalidates the run record and preserves these inputs. Multiple consumers or an additional test input block removal.
 - For a private checkout, the collector compares Zig digests of regular `.zig` files up to 8 MiB under `src/`. Changed sources and enough newer builds of the same name can retire obsolete tasks. Previous generations go first. A later pass can invalidate the last manifest. The latest `ZCACHE_KEEP_GENERATIONS` same-name compiler outputs by modification time stay protected.
 - A valid adoption receipt can qualify a pre-adoption executable and its matching `*_zcu.o` without replacement history if a newer known build of the same name exists. Shared worktrees skip source comparisons and the adoption exception.
 
@@ -291,7 +293,7 @@ For example, a failed ReleaseSmall build can leave one empty manifest while Debu
 
 ### Reading a decision
 
-Suppose a task produced A, then B, then C. With default settings, `gc --explain` shows C as current. A has a 24-hour grace period unless the store needs space. After an hour idle, if removing A is insufficient, the collector can also remove B. If C alone exceeds the size budget, the tool reports the excess and keeps C. Rebuilding B promotes it to the current generation. Manifest history alone only describes observed replacements. A retained file does not guarantee that Zig will reuse it.
+Suppose a task produced A, then B, then C. With default settings, `gc --explain` shows C as current. Under pressure GC can remove A, then B if needed. If C alone exceeds the budget, GC keeps C and reports the excess. Reverting the source to B can still trigger compilation because Zig’s manifest now describes C. The wrapper records the new current output after a successful build.
 
 `gc --explain` is read-only. Add `--apply` to execute and explain the same policy. Look for `Whole cache` to identify seven-day expiry or an unmet disk reserve.
 
@@ -305,7 +307,7 @@ Suppose a task produced A, then B, then C. With default settings, `gc --explain`
 | `ZCACHE_AUTO_GC` | `auto` | `auto` checks periodically, `always` attempts a sweep after each successful build, `off` allows manual GC only. |
 | `ZCACHE_MAX_MIB` | `2048` | Positive integer budget across managed local caches. |
 | `ZCACHE_MIN_FREE_MIB` | `0` | Free-space target in MiB. Zero disables disk pressure. |
-| `ZCACHE_KEEP_GENERATIONS` | `2`, or `1` after 1h idle under pressure | An explicit positive count overrides both defaults. Includes the current output. |
+| `ZCACHE_KEEP_GENERATIONS` | `1` | Number of generations to protect per input, including the current output. Must be positive. |
 | `ZCACHE_WORKTREES` | `0` | Set to `1` to share across trusted Git worktrees. |
 | `ZCACHE_ZIG` | `zig` on PATH | Absolute path to a specific compiler. |
 

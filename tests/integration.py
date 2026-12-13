@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import hashlib
+import json
 import os
 import re
 import resource
@@ -358,7 +359,7 @@ exit "${STATUS:-0}"
         self.assertFalse(local.exists())
         self.assertEqual(self.register("example"), local)
 
-    def add_generations(self, local, sizes):
+    def add_generations(self, local, sizes, age_seconds=0):
         """A complete no-input task and its replacements, newest first."""
         task = "a" * 32
         manifest = local / "h" / task
@@ -367,6 +368,7 @@ exit "${STATUS:-0}"
         text = subprocess.check_output(["zig", "cache-cat", manifest], text=True)
         current = re.search(r'\.discovered_hash = "(\w{32})"', text)[1]
         paths, rows = [], []
+        replaced = int(time.time()) - age_seconds
         for i, size in enumerate(sizes):
             key = current if i == 0 else f"{i:032x}"
             obj = local / "o" / key
@@ -374,7 +376,7 @@ exit "${STATUS:-0}"
             with (obj / "payload").open("wb") as f:
                 f.truncate(size)
             paths.append(obj)
-            rows.append(f"{task} {key} {1 if i else 0}\n")
+            rows.append(f"{task} {key} {replaced if i else 0}\n")
         data = "".join(rows).encode()
         (local / ".zig-cache-history-v1").write_bytes(hashlib.sha256(data).hexdigest().encode() + b"\n" + data)
         return paths
@@ -384,8 +386,8 @@ exit "${STATUS:-0}"
         current, previous = self.add_generations(oldest, [100000, 350000])
         newer_pair = self.add_generations(newer, [100000, 350000])
         (recent / "data").write_bytes(b"x" * 450000)
-        age(oldest.parent, 7200)
-        age(newer.parent, 4000)
+        age(oldest.parent, 120)
+        age(newer.parent, 60)
         self.env["ZCACHE_MAX_MIB"] = "1"
         self.register("recent")
         self.assertTrue(previous.exists(), "pressure check should be throttled")
@@ -398,16 +400,16 @@ exit "${STATUS:-0}"
         self.assertTrue(current.exists() and all(p.exists() for p in newer_pair) and recent.exists())
         self.assertNotIn("Over budget by", self.cli("stats"))
 
-    def test_idle_budget_preserves_current_and_stops_when_satisfied(self):
+    def test_active_budget_preserves_current_and_stops_when_satisfied(self):
         local = self.register("example")
         current, previous, older = self.add_generations(local, [600000, 300000, 300000])
-        age(local.parent, 7200)
         small = dict(ZCACHE_MAX_MIB="1")
-        # Even when replaced more than 24h ago, the backup is only eligible
-        # while under pressure. Removing generation 3 is sufficient here.
+        self.assertIn("Generations: 1 per input", self.cli("doctor"))
+        # Equal timestamps still prefer the oldest generation. Removing it
+        # satisfies the budget, so the new replacement gets its normal grace.
         preview = self.cli("gc", "--explain", **small)
         self.assertIn("Generation 3", preview)
-        self.assertIn(f"Keep {previous.name}  pressure relieved", preview)
+        self.assertIn(f"Keep {previous.name}  replaced less than 24h ago", preview)
         self.assertNotIn("Whole cache", preview)
         self.assertTrue(older.exists())
         self.cli("gc", "--apply", **small)
@@ -419,15 +421,20 @@ exit "${STATUS:-0}"
             f.truncate(2 * 1024**2)
         self.assertNotIn("Would remove", self.cli("gc", ZCACHE_KEEP_GENERATIONS="2", **small))
         self.assertNotIn("Would remove", self.cli("gc"))
-        age(local.parent, 3500)
-        self.assertNotIn("Would remove", self.cli("gc", **small))
-        age(local.parent, 7200)
         self.assertIn("Generation 2", self.cli("gc", "--apply", "--explain", **small))
         self.assertFalse(previous.exists())
         again = self.cli("gc", "--apply", **small)
         self.assertIn("Over budget by 1.0 MiB", again)
         self.assertIn("Removed: 0.0 MiB", again)
         self.assertTrue(current.exists())
+
+    def test_previous_generation_expires_without_pressure_unless_pinned(self):
+        local = self.register("example")
+        current, previous = self.add_generations(local, [100, 200], age_seconds=DAY + 1)
+        self.assertNotIn("Would remove", self.cli("gc", ZCACHE_KEEP_GENERATIONS="2"))
+        self.assertIn("superseded for 24h", self.cli("gc", "--explain", "--apply"))
+        self.assertTrue(current.exists())
+        self.assertFalse(previous.exists())
 
     def test_budget_check_cannot_delay_hourly_expiry(self):
         old = self.register("old")
@@ -436,7 +443,9 @@ exit "${STATUS:-0}"
         sweep = self.store / ".last-gc"
         probe = self.store / ".last-budget-check"
         age(sweep, 3400)
-        self.assertIn("Budget check due", self.cli("stats"))
+        report = self.cli("stats")
+        self.assertIn("Budget check due", report)
+        self.assertIn("Last automatic sweep: 0h 56m", report)
         self.assertFalse(probe.exists())
         before = sweep.stat().st_mtime_ns
         self.register("recent")
@@ -475,6 +484,8 @@ exit "${STATUS:-0}"
             fcntl.flock(fd, fcntl.LOCK_SH)
             self.register("recent")
             self.assertTrue(old.exists())
+            last = (self.store / ".last-gc").read_text().splitlines()[-1]
+            self.assertEqual(json.loads(last)["busy_projects"], 1)
         finally:
             os.close(fd)
         self.cli("build", cwd=self.base / "recent", STATUS="23", status=23)
@@ -493,6 +504,37 @@ exit "${STATUS:-0}"
         self.assertIn("InvalidTimestampFile", self.cli("build"))
         self.assertTrue(link.is_symlink() and old.exists())
         self.assertEqual(outside.read_text(), "preserve")
+
+    def test_auto_sweep_history_is_bounded_read_only_and_tolerates_old_stamps(self):
+        self.env.update(ZCACHE_AUTO_GC="always", ZCACHE_MAX_MIB="1")
+        local = self.register("demo")
+        stamp = self.store / ".last-gc"
+        stamp.write_bytes(b"")  # pre-0.15 timestamp
+        self.assertIn("Last automatic sweep:", self.cli("stats"))
+        current, previous = self.add_generations(local, [400000, 800000])
+        self.register("demo")
+        self.assertTrue(current.exists() and not previous.exists())
+        raw = stamp.read_bytes()
+        row = json.loads(raw)
+        self.assertEqual(row["removed_bytes"], 800000)
+        self.assertEqual(row["before_bytes"] - row["after_bytes"], 800000)
+        self.assertEqual(row["budget_bytes"], 1024**2)
+        self.assertEqual(row["busy_projects"], 0)
+        self.assertIn("Removed 0.8 MiB", self.cli("stats"))
+        self.cli("gc", "--explain")
+        self.cli("gc", "--apply")
+        self.cli("build", cwd=self.base / "demo", STATUS="23", status=23)
+        self.assertEqual(stamp.read_bytes(), raw)
+        for _ in range(16):
+            self.register("demo")
+        rows = [json.loads(line) for line in stamp.read_bytes().splitlines()]
+        self.assertEqual(len(rows), 16)
+        self.assertTrue(all(r["removed_bytes"] == 0 for r in rows))
+        self.assertNotIn("demo", stamp.read_text())
+        stamp.write_bytes(b"invalid\n")
+        self.assertNotIn("invalid", self.cli("stats"))
+        self.register("demo")
+        self.assertEqual(json.loads(stamp.read_bytes())["removed_bytes"], 0)
 
     def test_unowned_and_linked_data_survive_eviction(self):
         external = self.base / "external"
@@ -1377,7 +1419,8 @@ exit "${STATUS:-0}"
         result = self.cli("gc", "--apply", "--explain", real=True, ZCACHE_MAX_MIB="1")
         self.assertIn("Generation 3", result)
         self.assertIn("Protecting unfinished tasks", result)
-        self.assertEqual(2, len(list(local.glob("o/*/interrupted"))))
+        self.assertIn("Generation 2", result)
+        self.assertEqual(1, len(list(local.glob("o/*/interrupted"))))
         self.assertEqual(interrupted, empty_manifests())
         warm = self.cli("build", "--summary", "all", cwd=repo, real=True)
         self.assertRegex(warm, r"compile exe interrupted .*cached")
@@ -1458,7 +1501,8 @@ exit "${STATUS:-0}"
         usage.write_bytes(before)
         self.assertIn(second, self.cli("gc", "--apply", real=True))
         self.assertFalse((local / "o" / second).exists())
-        for key in (first, third, fourth):
+        self.assertFalse((local / "o" / third).exists())
+        for key in (first, fourth):
             self.assertTrue((local / "o" / key).exists())
         age(local.parent, 7200)
         self.assertIn("traced within 24h", self.cli("gc", "--explain", real=True, ZCACHE_MIN_FREE_MIB="1073741824"))
@@ -1487,7 +1531,7 @@ exit "${STATUS:-0}"
         before = set(local.glob("o/*/test"))
         self.assertEqual(4, len(before))
         self.assertNotIn("Would remove", self.cli("gc", real=True))
-        small = dict(ZCACHE_MAX_MIB="1")
+        small = dict(ZCACHE_MAX_MIB="1", ZCACHE_KEEP_GENERATIONS="2")
         preview = self.cli("gc", "--explain", real=True, **small)
         self.assertIn("superseded test executable", preview)
         self.assertIn("MiB referenced", self.cli("stats", **small))
@@ -1512,7 +1556,7 @@ exit "${STATUS:-0}"
         self.assertFalse(binary.exists())
         self.assertEqual((inode, 0), (ref.stat().st_ino, ref.stat().st_size))
         self.assertEqual(3, len(list(local.glob("o/*/test"))))
-        age(local.parent, 7200)
+        del small["ZCACHE_KEEP_GENERATIONS"]
         self.assertIn("superseded test executable", self.cli("gc", "--apply", "--explain", real=True, **small))
         self.assertEqual(2, len(list(local.glob("o/*/test"))))
         warm = self.cli("build", "test", "--summary", "all", cwd=repo, real=True)
@@ -1520,10 +1564,75 @@ exit "${STATUS:-0}"
         # Two other changes under per-build collection cannot accumulate
         # additional copies. Reverting to an evicted version must also work.
         for i in (3, 4, 0):
-            build(i, ZCACHE_AUTO_GC="always", ZCACHE_KEEP_GENERATIONS="1", **small)
+            build(i, ZCACHE_AUTO_GC="always", **small)
             self.assertEqual(2, len(list(local.glob("o/*/test"))))
         warm = self.cli("build", "test", "--summary", "all", cwd=repo, real=True)
         self.assertEqual(2, warm.count("run test cached"))
+
+    def test_pressure_retires_leaf_test_with_generated_and_absolute_inputs(self):
+        repo = self.base / "fixtures"
+        repo.mkdir()
+        (repo / "build.zig").write_text("""const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("main.zig"),
+        .target = b.graph.host,
+    }) });
+    const run = b.addRunArtifact(tests);
+    run.addFileInput(b.addWriteFiles().add("fixture.bin", "generated"));
+    run.addFileInput(b.path("fixture.json"));
+    b.step("test", "Run tests").dependOn(&run.step);
+}
+""")
+        fixture = repo / "fixture.json"
+        fixture.write_text("{}")
+        source = repo / "main.zig"
+        def build():
+            return self.cli("build", "test", "--summary", "all", real=True, cwd=repo,
+                            ZCACHE_AUTO_GC="off")
+        source.write_text('test "before" {}\n')
+        build()
+        local, = self.store.glob("*/local")
+        old, = local.glob("o/*/test")
+        generated, = local.glob("o/*/fixture.bin")
+        source.write_text('test "after" {}\n')
+        build()
+        small = dict(real=True, ZCACHE_MAX_MIB="1")
+        preview = self.cli("gc", "--explain", **small)
+        self.assertIn("superseded test executable", preview)
+        key = re.search(r"Would invalidate h/(\w{32})", preview)[1]
+        ref = local / "h" / key
+        original = ref.read_bytes()
+        for path in (old.relative_to(local), generated.relative_to(local), fixture):
+            self.assertIn(os.fsencode(path), original)
+        # The run must be the only consumer and have no useful output.
+        duplicate = local / "h" / ("e" * 32)
+        duplicate.write_bytes(original)
+        self.assertNotIn(old.parent.name, self.cli("gc", **small))
+        duplicate.unlink()
+        # A second test input makes the consumer ambiguous. Keep the binary.
+        ref.write_bytes(original.replace(b"fixture.json", b"another/test"))
+        self.assertNotIn(old.parent.name, self.cli("gc", **small))
+        ref.write_bytes(original)
+        text = subprocess.check_output(["zig", "cache-cat", ref], text=True)
+        output = re.search(r'\.discovered_hash = "(\w{32})"', text)[1]
+        for name in (key, output):
+            directory = local / "o" / name
+            directory.mkdir(exist_ok=True)
+            extra = directory / "keep"
+            extra.write_bytes(b"downstream")
+            self.assertNotIn(old.parent.name, self.cli("gc", **small))
+            extra.unlink()
+        self.assertEqual(original, ref.read_bytes())
+        self.assertIn(old.parent.name, self.cli("gc", "--apply", **small))
+        self.assertFalse(old.exists())
+        self.assertEqual(b"", ref.read_bytes())
+        self.assertEqual(b"generated", generated.read_bytes())
+        self.assertEqual("{}", fixture.read_text())
+        self.assertIn("run test cached", build())
+        source.write_text('test "before" {}\n')
+        build()
+        self.assertIn("run test cached", build())
 
     def test_pressure_requires_stale_source_and_respects_trace_and_extra_files(self):
         repo = self.base / "variants"
@@ -1543,7 +1652,7 @@ exit "${STATUS:-0}"
         self.assertNotIn(key, self.cli("gc", real=True, **small))
         main.write_text(main.read_text().replace("old", "alt"))
         age(local.parent, 7200)
-        self.assertNotIn(key, self.cli("gc", real=True, ZCACHE_MAX_MIB="1"))
+        self.assertNotIn(key, self.cli("gc", real=True, ZCACHE_MAX_MIB="1", ZCACHE_KEEP_GENERATIONS="2"))
         extra = old.parent / "extra"
         extra.write_text("unknown")
         self.assertNotIn(key, self.cli("gc", "--apply", real=True, **small))
@@ -1605,7 +1714,8 @@ exit "${STATUS:-0}"
         self.assertEqual(3, len(list(local.glob("o/*/linuxdemo"))))
         result = self.cli("gc", "--explain", "--apply", real=True, ZCACHE_MAX_MIB="1")
         self.assertIn("Generation 3", result)
-        self.assertEqual(2, len(list(local.glob("o/*/linuxdemo"))))
+        self.assertIn("Generation 2", result)
+        self.assertEqual(1, len(list(local.glob("o/*/linuxdemo"))))
         warm = self.cli("build", "-Dtarget=x86_64-linux", "--summary", "all", cwd=repo, real=True)
         self.assertRegex(warm, r"compile exe linuxdemo .*cached")
 
@@ -1640,9 +1750,9 @@ exit "${STATUS:-0}"
         self.assertEqual({task: out for task, out, t in rows if t == "0"},
                          {task: out for task, out in expected.items() if (local / "o" / out).is_dir()})
         first = next(out for _, out, t in rows if t != "0")
-        self.assertIn("generation 2", self.cli("gc", "--explain", real=True))
-        self.assertNotIn("Would remove", self.cli("gc", real=True))
-        self.assertIn(first, self.cli("gc", real=True, ZCACHE_KEEP_GENERATIONS="1"))
+        self.assertIn("generation 2", self.cli("gc", "--explain", real=True, ZCACHE_KEEP_GENERATIONS="2"))
+        self.assertNotIn("Would remove", self.cli("gc", real=True, ZCACHE_KEEP_GENERATIONS="2"))
+        self.assertIn(first, self.cli("gc", real=True))
         # A failed Zig process must never advance the last successful snapshot.
         index_before = history.read_bytes()
         (other / "src/main.zig").write_text("invalid syntax")
@@ -1679,14 +1789,13 @@ exit "${STATUS:-0}"
         self.assertEqual(self.cli("gc", real=True), preview)
         self.assertIn(first, preview)
         self.assertEqual(index_before, history.read_bytes())
-        applied = self.cli("gc", "--apply", "--explain", real=True)
+        applied = self.cli("gc", "--apply", "--explain", real=True, ZCACHE_KEEP_GENERATIONS="2")
         self.assertIn("Generation 3", applied)
         self.assertFalse((local / "o" / first).exists())
         self.assertTrue(foreign.exists())
-        self.assertNotIn("Would remove", self.cli("gc", real=True))
+        self.assertNotIn("Would remove", self.cli("gc", real=True, ZCACHE_KEEP_GENERATIONS="2"))
         self.assertIn("cached", build(other, b"third"))
-        # The same cache remains warm after an idle, over-budget sweep.
-        age(local.parent, 7200)
+        # The default can retire the previous generation on an active project.
         plan = self.cli("gc", "--explain", real=True)
         self.assertIn("Generation 2", plan)
         self.assertNotIn("Whole cache", plan)

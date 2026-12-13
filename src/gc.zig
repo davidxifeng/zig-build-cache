@@ -37,7 +37,7 @@ const Sweep = struct {
     root: Dir,
     now: i64,
     limit: u64,
-    generations: c.Generations,
+    generations: usize,
     shortfall: u64,
     total: u64 = 0,
     removed: u64 = 0,
@@ -51,10 +51,6 @@ const Sweep = struct {
 
     fn pressureReason(self: *const Sweep) Str {
         return if (self.total > self.limit) "over budget" else "low disk space";
-    }
-
-    fn keep(self: *const Sweep, entry: Entry) usize {
-        return self.generations.keep(self.now - entry.info.used.toSeconds(), self.needsSpace());
     }
 
     fn inventory(self: *Sweep) ![]Entry {
@@ -176,15 +172,11 @@ const Sweep = struct {
         if (self.explain) try traces.summary().report(app);
         var locks: manifest.Locks = .{ .pressure = self.needsSpace(), .apply = self.mode != .preview };
         defer locks.release(scratch);
-        const retain = self.keep(entry.*);
-        if (self.explain and retain < self.generations.normal)
-            try app.print("  Idle for at least 1h: keep the latest generation per input while under pressure.\n", .{});
         var plan = objects.candidates(scratch, local, o, &traces, &locks, self.explain, .{
             .dir = dir,
             .key = entry.key,
             .label = entry.info.label,
-            .keep = retain,
-            .normal_keep = self.generations.normal,
+            .keep = self.generations,
         }) catch |err| {
             if (self.mode != .automatic) try app.print("Skipped object analysis for {s} ({s})\n", .{ entry.info.label, @errorName(err) });
             return;
@@ -195,14 +187,8 @@ const Sweep = struct {
         };
         if (self.explain and traces.peak > 0) try app.print("  Tracked on disk: {d:.2} MiB\n", .{c.sizeMiB(plan.tracked)});
         for (plan.items) |obj| {
-            // Do not let age or a trace budget consume the backup generation
-            // after earlier removals have satisfied the store's targets.
-            if (obj.pressure_only and !self.needsSpace()) {
-                if (self.explain) try app.print("  Keep {s}  pressure relieved\n", .{&obj.key});
-                continue;
-            }
-            const expired = !obj.pressure_only and self.now - obj.since() >= c.day;
-            const pressure = !obj.pressure_only and obj.last_seen != null and plan.tracked > traces.budget();
+            const expired = self.now - obj.since() >= c.day;
+            const pressure = obj.last_seen != null and plan.tracked > traces.budget();
             if (!expired and !pressure and !self.needsSpace()) {
                 if (self.explain) try app.print("  Keep {s}  replaced less than 24h ago, within budget\n", .{&obj.key});
                 continue;
@@ -275,7 +261,7 @@ const Sweep = struct {
         defer arena.deinit();
         var app = self.app;
         app.alloc = arena.allocator();
-        try objects.report(app, local, self.now, self.keep(entry));
+        try objects.report(app, local, self.now, self.generations);
     }
 
     fn sweep(self: *Sweep, compiler: Str, entries: []Entry) !void {
@@ -366,7 +352,8 @@ pub fn run(app: c.App, mode: Mode, compiler: Str, explain: bool) !void {
     var collector = Sweep{ .app = app, .mode = mode, .explain = explain, .root = root, .now = now, .limit = limit, .generations = generations, .shortfall = space.shortfall() };
     const entries = try collector.inventory();
     // Reuse the locked inventory when a pressure check needs a full sweep.
-    if (action == .probe and !collector.needsSpace()) return schedule.record(app, root, .probe);
+    if (action == .probe and !collector.needsSpace()) return schedule.record(app, root, null);
+    const before = collector.total;
     try collector.sweep(compiler, entries);
     if (mode == .stats) try schedule.report(app, root, now);
     if (mode == .preview and space.shortfall() > collector.removed)
@@ -375,7 +362,14 @@ pub fn run(app: c.App, mode: Mode, compiler: Str, explain: bool) !void {
         try app.print("After GC. ", .{});
         try disk.Space.measure(app, minimum).report(app);
     }
-    if (mode == .automatic) try schedule.record(app, root, .sweep);
+    if (mode == .automatic) try schedule.record(app, root, .{
+        .unix_seconds = app.now(),
+        .before_bytes = before,
+        .removed_bytes = collector.removed,
+        .after_bytes = collector.total,
+        .budget_bytes = limit,
+        .busy_projects = collector.busy,
+    });
 }
 
 test "LRU sorts oldest projects first with a stable tie breaker" {

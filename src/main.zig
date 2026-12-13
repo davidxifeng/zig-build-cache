@@ -16,9 +16,9 @@ const disk = @import("disk.zig");
 const gc = @import("gc.zig");
 const schedule = @import("schedule.zig");
 const Str = c.Str;
-const version = "0.14.0";
+const version = "0.15.0";
 const help =
-    \\zig-cache 0.14.0  |  Manage local Zig build caches
+    \\zig-cache 0.15.0  |  Manage local Zig build caches
     \\
     \\  zig-cache build [args...]        Build with a managed cache
     \\  zig-cache trace [step] [-D...]   Build and record generated outputs
@@ -37,7 +37,7 @@ const help =
     \\  zig-cache --version              Print wrapper version
     \\
     \\Also wraps test, run, build-exe, build-lib, build-obj and test-obj.
-    \\ZCACHE_MAX_MIB=2048  ZCACHE_MIN_FREE_MIB=0  ZCACHE_WORKTREES=0
+    \\ZCACHE_MAX_MIB=2048  ZCACHE_MIN_FREE_MIB=0  ZCACHE_KEEP_GENERATIONS=1  ZCACHE_WORKTREES=0
     \\ZCACHE_HOME=~/.cache/zig/projects  ZIG_GLOBAL_CACHE_DIR=~/.cache/zig/global
     \\ZCACHE_AUTO_GC=auto|always|off  ZCACHE_EXISTING=managed|preserve
     \\
@@ -172,14 +172,13 @@ fn command(app: c.App, args: []const Str) !u8 {
         try cache_paths.check(app, null, &.{});
         const ver = try app.version();
         const generations = try app.generations();
-        try app.print("zig-cache {s}\nZig {s} ({s})\nManaged root: {s}\nBudget: {d} MiB\nGenerations: {d} ({d} after 1h idle under pressure)\nWorktree sharing: {s}\nObject analysis: {s}\n", .{
+        try app.print("zig-cache {s}\nZig {s} ({s})\nManaged root: {s}\nBudget: {d} MiB\nGenerations: {d} per input (including current)\nWorktree sharing: {s}\nObject analysis: {s}\n", .{
             version,
             ver,
             app.zig,
             app.root,
             (try app.limit()) / c.mib,
-            generations.normal,
-            generations.idle,
+            generations,
             if (c.eq(app.env.get("ZCACHE_WORKTREES") orelse "0", "1")) "on" else "off",
             if (manifest.supported(ver)) "enabled" else "unsupported",
         });
@@ -256,6 +255,7 @@ test "explicit cache settings win but program arguments are opaque" {
 
 test {
     _ = @import("global_payload.zig");
+    _ = @import("pressure.zig");
     _ = project;
     _ = cache_paths;
     _ = global_objects;
