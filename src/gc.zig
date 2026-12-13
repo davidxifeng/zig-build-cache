@@ -1,6 +1,6 @@
 //! A preview and an actual sweep use the same plan. Logical sizes exclude
-//! busy entries and metadata. Pressure can retire verified obsolete tasks
-//! without evicting an active checkout.
+//! busy entries and metadata. The size budget can retire old generations
+//! but cannot evict a project. Expiry and an opt-in disk reserve are separate.
 const std = @import("std");
 const c = @import("common.zig");
 const disk = @import("disk.zig");
@@ -37,6 +37,7 @@ const Sweep = struct {
     root: Dir,
     now: i64,
     limit: u64,
+    generations: c.Generations,
     shortfall: u64,
     total: u64 = 0,
     removed: u64 = 0,
@@ -52,12 +53,17 @@ const Sweep = struct {
         return if (self.total > self.limit) "over budget" else "low disk space";
     }
 
+    fn keep(self: *const Sweep, entry: Entry) usize {
+        return self.generations.keep(self.now - entry.info.used.toSeconds(), self.needsSpace());
+    }
+
     fn inventory(self: *Sweep) ![]Entry {
         const app = self.app;
         var result: std.ArrayList(Entry) = .empty;
         var iter = self.root.iterate();
         while (try iter.next(app.io)) |entry| {
-            if (entry.kind != .directory or !c.isHash(entry.name)) continue;
+            if (entry.kind != .directory) continue;
+            const key = store.directoryKey(entry.name) orelse continue;
             const dir = try self.root.openDir(app.io, entry.name, c.open_options);
             defer dir.close(app.io);
             if (!try store.lockFile(dir).tryLock(app.io, .exclusive)) {
@@ -65,11 +71,14 @@ const Sweep = struct {
                 if (self.explain) try app.print("Skip {s}  project locked by a build\n", .{entry.name});
                 continue;
             }
-            const key = entry.name[0..32].*;
             const info = store.verify(app, dir, key) catch {
                 if (self.explain) try app.print("Skip {s}  unverified owner\n", .{entry.name});
                 continue;
             };
+            if (!c.eq(entry.name, info.name)) {
+                if (self.explain) try app.print("Skip {s}  directory name does not match owner\n", .{entry.name});
+                continue;
+            }
             const local = dir.openDir(app.io, "local", c.open_options) catch continue;
             defer local.close(app.io);
             const bytes = try app.size(local);
@@ -87,7 +96,7 @@ const Sweep = struct {
     // never let a stale plan act on a new generation.
     fn reacquire(self: *Sweep, entry: Entry) !?Dir {
         const io = self.app.io;
-        const dir = try self.root.openDir(io, &entry.key, c.open_options);
+        const dir = try self.root.openDir(io, entry.info.name, c.open_options);
         errdefer dir.close(io);
         if (try store.lockFile(dir).tryLock(io, .exclusive)) {
             const info = try store.verify(self.app, dir, entry.key);
@@ -167,7 +176,16 @@ const Sweep = struct {
         if (self.explain) try traces.summary().report(app);
         var locks: manifest.Locks = .{ .pressure = self.needsSpace(), .apply = self.mode != .preview };
         defer locks.release(scratch);
-        var plan = objects.candidates(scratch, local, o, &traces, &locks, self.explain, .{ .dir = dir, .key = entry.key, .label = entry.info.label }) catch |err| {
+        const retain = self.keep(entry.*);
+        if (self.explain and retain < self.generations.normal)
+            try app.print("  Idle for at least 1h: keep the latest generation per input while under pressure.\n", .{});
+        var plan = objects.candidates(scratch, local, o, &traces, &locks, self.explain, .{
+            .dir = dir,
+            .key = entry.key,
+            .label = entry.info.label,
+            .keep = retain,
+            .normal_keep = self.generations.normal,
+        }) catch |err| {
             if (self.mode != .automatic) try app.print("Skipped object analysis for {s} ({s})\n", .{ entry.info.label, @errorName(err) });
             return;
         };
@@ -177,8 +195,14 @@ const Sweep = struct {
         };
         if (self.explain and traces.peak > 0) try app.print("  Tracked on disk: {d:.2} MiB\n", .{c.sizeMiB(plan.tracked)});
         for (plan.items) |obj| {
-            const expired = self.now - obj.since() >= c.day;
-            const pressure = obj.last_seen != null and plan.tracked > traces.budget();
+            // Do not let age or a trace budget consume the backup generation
+            // after earlier removals have satisfied the store's targets.
+            if (obj.pressure_only and !self.needsSpace()) {
+                if (self.explain) try app.print("  Keep {s}  pressure relieved\n", .{&obj.key});
+                continue;
+            }
+            const expired = !obj.pressure_only and self.now - obj.since() >= c.day;
+            const pressure = !obj.pressure_only and obj.last_seen != null and plan.tracked > traces.budget();
             if (!expired and !pressure and !self.needsSpace()) {
                 if (self.explain) try app.print("  Keep {s}  replaced less than 24h ago, within budget\n", .{&obj.key});
                 continue;
@@ -234,7 +258,7 @@ const Sweep = struct {
         if (self.explain) {
             if (self.now - entry.info.used.toSeconds() >= 7 * c.day) {
                 try self.app.print("  Whole cache: idle for 7 days\n", .{});
-            } else try self.app.print("  Whole cache: {s}, least recently used\n", .{self.pressureReason()});
+            } else try self.app.print("  Whole cache: low disk space, least recently used\n", .{});
         }
         try self.remove(dir, "local", entry.bytes, entry.info.label);
         if (self.mode != .preview) {
@@ -251,7 +275,7 @@ const Sweep = struct {
         defer arena.deinit();
         var app = self.app;
         app.alloc = arena.allocator();
-        try objects.report(app, local, self.now);
+        try objects.report(app, local, self.now, self.keep(entry));
     }
 
     fn sweep(self: *Sweep, compiler: Str, entries: []Entry) !void {
@@ -286,8 +310,10 @@ const Sweep = struct {
                     try self.trim(entry);
                 } else if (self.explain) try self.app.print("  Skip object analysis: compiler mismatch\n", .{});
             }
+            // The opt-in disk reserve alone can justify early whole-project
+            // eviction. Stop once it is met, even if the store is over budget.
             for (entries) |entry| {
-                if (!self.needsSpace()) break;
+                if (self.removed >= self.shortfall) break;
                 if (entry.bytes == 0) continue;
                 if (self.now - entry.info.used.toSeconds() >= c.hour) {
                     try self.evict(entry);
@@ -304,14 +330,16 @@ const Sweep = struct {
             self.limit / c.mib,
             self.busy,
         });
-        if (self.total > self.limit)
+        if (self.total > self.limit) {
             try self.app.print("Over budget by {d:.1} MiB.\n", .{c.sizeMiB(self.total - self.limit)});
+            if (self.mode != .stats) try self.app.print("The size budget alone never removes a whole project cache.\n", .{});
+        }
     }
 };
 
 pub fn run(app: c.App, mode: Mode, compiler: Str, explain: bool) !void {
     if (mode != .stats) try @import("cache_paths.zig").check(app, null, &.{});
-    _ = try app.generations();
+    const generations = try app.generations();
     const limit = try app.limit();
     const minimum = try disk.reserve(app);
     var space = disk.Space{ .minimum = minimum, .free = null };
@@ -335,7 +363,7 @@ pub fn run(app: c.App, mode: Mode, compiler: Str, explain: bool) !void {
         if (action == .off or action == .wait) return;
         if (minimum > 0) space = disk.Space.measure(app, minimum);
     }
-    var collector = Sweep{ .app = app, .mode = mode, .explain = explain, .root = root, .now = now, .limit = limit, .shortfall = space.shortfall() };
+    var collector = Sweep{ .app = app, .mode = mode, .explain = explain, .root = root, .now = now, .limit = limit, .generations = generations, .shortfall = space.shortfall() };
     const entries = try collector.inventory();
     // Reuse the locked inventory when a pressure check needs a full sweep.
     if (action == .probe and !collector.needsSpace()) return schedule.record(app, root, .probe);
@@ -351,7 +379,7 @@ pub fn run(app: c.App, mode: Mode, compiler: Str, explain: bool) !void {
 }
 
 test "LRU sorts oldest projects first with a stable tie breaker" {
-    const entry: Entry = .{ .key = @splat('a'), .bytes = 1, .info = .{ .version = "0.17.1", .used = .fromNanoseconds(10), .label = "a" } };
+    const entry: Entry = .{ .key = @splat('a'), .bytes = 1, .info = .{ .name = "a", .version = "0.17.1", .used = .fromNanoseconds(10), .label = "a" } };
     var other = entry;
     other.key = @splat('b');
     try std.testing.expect(Entry.older({}, entry, other));

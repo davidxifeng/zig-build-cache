@@ -33,6 +33,15 @@ pub fn percent(bytes: u64, total: u64) f64 {
     return 100 * @as(f64, @floatFromInt(bytes)) / @as(f64, @floatFromInt(total));
 }
 
+pub const Generations = struct {
+    normal: usize = 2,
+    idle: usize = 1,
+
+    pub fn keep(self: Generations, idle_seconds: i64, pressure: bool) usize {
+        return if (pressure and idle_seconds >= hour) self.idle else self.normal;
+    }
+};
+
 pub const App = struct {
     io: std.Io,
     alloc: std.mem.Allocator,
@@ -69,10 +78,11 @@ pub const App = struct {
         return std.Io.Timestamp.now(self.io, .real).toSeconds();
     }
 
-    pub fn generations(self: App) !usize {
-        const n = std.fmt.parseUnsigned(usize, self.env.get("ZCACHE_KEEP_GENERATIONS") orelse "2", 10) catch return error.InvalidGenerations;
+    pub fn generations(self: App) !Generations {
+        const value = self.env.get("ZCACHE_KEEP_GENERATIONS") orelse return .{};
+        const n = std.fmt.parseUnsigned(usize, value, 10) catch return error.InvalidGenerations;
         if (n == 0) return error.InvalidGenerations;
-        return n;
+        return .{ .normal = n, .idle = n };
     }
 
     pub fn limit(self: App) !u64 {
@@ -95,6 +105,15 @@ pub const App = struct {
         return total;
     }
 };
+
+test "only pressure on an idle project relaxes the default generation count" {
+    const defaults: Generations = .{};
+    try std.testing.expectEqual(2, defaults.keep(hour - 1, true));
+    try std.testing.expectEqual(2, defaults.keep(hour, false));
+    try std.testing.expectEqual(1, defaults.keep(hour, true));
+    const explicit: Generations = .{ .normal = 3, .idle = 3 };
+    try std.testing.expectEqual(3, explicit.keep(day, true));
+}
 
 test "cache keys are lowercase 128-bit hex" {
     try std.testing.expect(isHash("0123456789abcdef0123456789abcdef"));

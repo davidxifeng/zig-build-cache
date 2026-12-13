@@ -5,6 +5,26 @@ const c = @import("common.zig");
 const Dir = c.Dir;
 const Str = c.Str;
 
+// Configure the child compiler and all read-only reports from the same
+// environment. Never use the shared parent as a target for either collector.
+pub fn configure(a: std.mem.Allocator, env: *std.process.Environ.Map) !Str {
+    const join = std.fs.path.join;
+    if (env.get("ZCACHE_HOME") == null or env.get("ZIG_GLOBAL_CACHE_DIR") == null) {
+        const xdg = env.get("XDG_CACHE_HOME") orelse "";
+        const base = if (xdg.len > 0)
+            try join(a, &.{ xdg, "zig" })
+        else
+            try join(a, &.{ env.get("HOME") orelse return error.HomeNotSet, ".cache", "zig" });
+        if (env.get("ZIG_GLOBAL_CACHE_DIR") == null)
+            try env.put("ZIG_GLOBAL_CACHE_DIR", try join(a, &.{ base, "global" }));
+        if (env.get("ZCACHE_HOME") == null)
+            try env.put("ZCACHE_HOME", try join(a, &.{ base, "projects" }));
+    }
+    const home = env.get("ZCACHE_HOME").?;
+    if (!std.fs.path.isAbsolute(home)) return error.ExpectedAbsoluteCacheHome;
+    return join(a, &.{ home, "v1" });
+}
+
 fn contains(parent: Str, child: Str) bool {
     if (parent.len > child.len) return false;
     if (parent.len != child.len and parent.len != 1 and child[parent.len] != '/') return false;

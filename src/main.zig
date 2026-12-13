@@ -16,9 +16,9 @@ const disk = @import("disk.zig");
 const gc = @import("gc.zig");
 const schedule = @import("schedule.zig");
 const Str = c.Str;
-const version = "0.13.0";
+const version = "0.14.0";
 const help =
-    \\zig-cache 0.13.0  |  Manage local Zig build caches
+    \\zig-cache 0.14.0  |  Manage local Zig build caches
     \\
     \\  zig-cache build [args...]        Build with a managed cache
     \\  zig-cache trace [step] [-D...]   Build and record generated outputs
@@ -38,7 +38,8 @@ const help =
     \\
     \\Also wraps test, run, build-exe, build-lib, build-obj and test-obj.
     \\ZCACHE_MAX_MIB=2048  ZCACHE_MIN_FREE_MIB=0  ZCACHE_WORKTREES=0
-    \\ZCACHE_HOME=~/.cache/zig-managed  ZCACHE_AUTO_GC=auto|always|off  ZCACHE_EXISTING=managed|preserve
+    \\ZCACHE_HOME=~/.cache/zig/projects  ZIG_GLOBAL_CACHE_DIR=~/.cache/zig/global
+    \\ZCACHE_AUTO_GC=auto|always|off  ZCACHE_EXISTING=managed|preserve
     \\
 ;
 
@@ -60,7 +61,7 @@ fn invoke(app: c.App, args: []const Str, tracing: bool) !u8 {
     @memcpy(argv[1..], args);
     if (tracing and app.env.get("ZIG_LOCAL_CACHE_DIR") != null) return error.UnmanagedTrace;
     if (!tracing and (!manages(args) or app.env.get("ZIG_LOCAL_CACHE_DIR") != null)) {
-        return std.process.replace(app.io, .{ .argv = argv });
+        return std.process.replace(app.io, .{ .argv = argv, .environ_map = app.env });
     }
     try cache_paths.check(app, null, args);
     const policy = try schedule.Policy.read(app);
@@ -73,14 +74,13 @@ fn invoke(app: c.App, args: []const Str, tracing: bool) !u8 {
     const desc = try store.describe(app, compiler, base);
     if (try project.preserve(app, base, desc)) {
         if (tracing) return error.NativeTrace;
-        return std.process.replace(app.io, .{ .argv = argv });
+        return std.process.replace(app.io, .{ .argv = argv, .environ_map = app.env });
     }
-    const key = store.keyFor(desc);
     const term = block: {
         const lease = try store.acquire(app, desc);
         defer lease.close(app.io);
         var env = try app.env.clone(app.alloc);
-        try env.put("ZIG_LOCAL_CACHE_DIR", try app.join(&.{ app.root, &key, "local" }));
+        try env.put("ZIG_LOCAL_CACHE_DIR", try app.join(&.{ app.root, desc.name, "local" }));
         var outputs: trace.Outputs = .empty;
         const result = if (tracing) try trace.run(app, &env, lease, args[1..], &outputs) else normal: {
             var child = try std.process.spawn(app.io, .{
@@ -171,13 +171,15 @@ fn command(app: c.App, args: []const Str) !u8 {
     } else if (c.eq(args[0], "doctor") and args.len <= 2) {
         try cache_paths.check(app, null, &.{});
         const ver = try app.version();
-        try app.print("zig-cache {s}\nZig {s} ({s})\nManaged root: {s}\nBudget: {d} MiB\nGenerations: {d}\nWorktree sharing: {s}\nObject analysis: {s}\n", .{
+        const generations = try app.generations();
+        try app.print("zig-cache {s}\nZig {s} ({s})\nManaged root: {s}\nBudget: {d} MiB\nGenerations: {d} ({d} after 1h idle under pressure)\nWorktree sharing: {s}\nObject analysis: {s}\n", .{
             version,
             ver,
             app.zig,
             app.root,
             (try app.limit()) / c.mib,
-            try app.generations(),
+            generations.normal,
+            generations.idle,
             if (c.eq(app.env.get("ZCACHE_WORKTREES") orelse "0", "1")) "on" else "off",
             if (manifest.supported(ver)) "enabled" else "unsupported",
         });
@@ -197,11 +199,10 @@ fn run(init: std.process.Init, out: *std.Io.Writer) !u8 {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     const env = init.environ_map;
-    const home = env.get("ZCACHE_HOME") orelse try std.fs.path.join(a, &.{ env.get("HOME") orelse return error.HomeNotSet, ".cache/zig-managed" });
-    if (!std.fs.path.isAbsolute(home)) return error.ExpectedAbsoluteCacheHome;
+    const root = try cache_paths.configure(a, env);
     const zig = env.get("ZCACHE_ZIG") orelse "zig";
     if (!c.eq(zig, "zig") and !std.fs.path.isAbsolute(zig)) return error.ExpectedAbsoluteZigPath;
-    const app: c.App = .{ .io = init.io, .alloc = a, .env = env, .out = out, .zig = zig, .root = try std.fs.path.join(a, &.{ home, "v1" }) };
+    const app: c.App = .{ .io = init.io, .alloc = a, .env = env, .out = out, .zig = zig, .root = root };
     return command(app, args[1..]);
 }
 

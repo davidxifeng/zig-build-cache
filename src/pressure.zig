@@ -162,20 +162,29 @@ const Product = struct {
     }
 };
 
+pub const Context = struct {
+    dir: c.Dir,
+    key: Hash,
+    label: c.Str,
+    keep: usize,
+    // Idle projects may shed a superseded generation of the same input.
+    // Do not relax the evidence required to invalidate a different task.
+    normal_keep: usize,
+};
+
 pub const Plan = struct {
     items: []const Candidate = &.{},
 
-    pub fn collect(app: c.App, dir: c.Dir, local: c.Dir, o: c.Dir, key: Hash, label: c.Str, snap: *const manifest.Snapshot, locks: *const manifest.Locks, proofs: *const history.Proofs, traces: *const Usage) !Plan {
+    pub fn collect(app: c.App, ctx: Context, local: c.Dir, o: c.Dir, snap: *const manifest.Snapshot, locks: *const manifest.Locks, proofs: *const history.Proofs, traces: *const Usage) !Plan {
         const a = app.alloc;
-        const plain = std.fs.path.isAbsolute(label);
-        const project: ?c.Dir = if (plain) c.Dir.cwd().openDir(app.io, label, c.open_options) catch null else null;
+        const plain = std.fs.path.isAbsolute(ctx.label);
+        const project: ?c.Dir = if (plain) c.Dir.cwd().openDir(app.io, ctx.label, c.open_options) catch null else null;
         defer if (project) |p| p.close(app.io);
-        const adopted = if (project != null) adoptionTime(app, dir, local, key, label) catch null else null;
+        const adopted = if (project != null) adoptionTime(app, ctx.dir, local, ctx.key, ctx.label) catch null else null;
         var graph: Graph = .{};
         try graph.read(app, project, snap, locks);
         var times: std.StringHashMapUnmanaged(std.ArrayList(i128)) = .empty;
         var list: std.ArrayList(Candidate) = .empty;
-        const keep = try app.generations();
         var iter = o.iterate();
         while (try iter.next(app.io)) |entry| {
             if (entry.kind != .directory or !c.isHash(entry.name)) continue;
@@ -205,7 +214,7 @@ pub const Plan = struct {
             }
             const reason: Reason = if (proof) |replacement| blk: {
                 if (owner != null or replacement.shared) continue;
-                if (replacement.generation > keep) {
+                if (replacement.generation > ctx.keep) {
                     if (run == null) continue; // handled by the ordinary pass
                     break :blk .superseded_test;
                 }
@@ -229,7 +238,7 @@ pub const Plan = struct {
         for (list.items) |item| {
             if (item.reason != .superseded_test) {
                 const recent = times.get(item.name) orelse continue;
-                const required = if (item.reason == .adopted_output) 1 else keep;
+                const required = if (item.reason == .adopted_output) 1 else ctx.normal_keep;
                 if (recent.items.len < required or recent.items[required - 1] <= item.time) continue;
             }
             list.items[n] = item;

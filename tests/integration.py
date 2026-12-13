@@ -138,7 +138,8 @@ exit "${STATUS:-0}"
         self.assertRegex(result.stdout + result.stderr, r"compile exe shellbuild .*cached")
         self.assertTrue((repo / "zig-out/bin/shellbuild").is_file())
         self.assertFalse((repo / ".zig-cache").exists())
-        self.assertFalse(cold.exists())
+        # A size limit cannot authorize deleting an opaque cache.
+        self.assertTrue((cold / "data").exists())
 
     def test_cache_boundaries_prevent_managed_eviction_of_global_packages(self):
         local = self.register("project")
@@ -159,6 +160,96 @@ exit "${STATUS:-0}"
             self.assertEqual(package.read_bytes(), b"preserve")
         self.assertFalse((global_root / "missing").exists())
         self.assertIn("Managed caches: 1", self.cli("stats", ZIG_GLOBAL_CACHE_DIR=str(alias)))
+
+    def use_default_layout(self):
+        for key in ("ZCACHE_HOME", "ZIG_GLOBAL_CACHE_DIR", "XDG_CACHE_HOME"):
+            self.env.pop(key, None)
+        home = self.base / "home"
+        home.mkdir()
+        self.env["HOME"] = str(home)
+        root = home / ".cache" / "zig"
+        self.store = root / "projects" / "v1"
+        return root
+
+    def test_default_layout_real_compiler_and_old_caches_untouched(self):
+        root = self.use_default_layout()
+        repo = self.base / "example-project"
+        repo.mkdir()
+        report = self.cli("doctor", cwd=repo, real=True)
+        self.assertIn(f"Managed root: {self.store}\n", report)
+        self.assertIn(f"Global cache (manual global gc only): {root / 'global'}\n", report)
+        self.assertFalse(root.exists())
+        legacy = [root.parent / "zig-managed/v1/old", root / "o/old"]
+        for p in legacy:
+            p.parent.mkdir(parents=True)
+            p.write_bytes(b"keep")
+        compiler_env = self.cli("zig", "env", real=True)
+        reported = re.search(r'\.global_cache_dir = "([^"]+)"', compiler_env)[1]
+        self.assertEqual((self.base / reported).resolve(), root / "global")
+        self.assertIn(f'.ZIG_GLOBAL_CACHE_DIR = "{root / "global"}"', compiler_env)
+        (repo / "probe.zig").write_text("export fn probe() u32 { return 42; }\n")
+        self.cli("build-obj", "probe.zig", cwd=repo, real=True)
+        local, = self.store.glob("*/local")
+        self.assertRegex(local.parent.name, r"^example-project-[0-9a-f]{32}$")
+        self.assertIn(str(local), report)
+        self.assertTrue((local / "h").is_dir())
+        self.assertTrue((root / "global/b").is_dir())
+        self.assertFalse((repo / ".zig-cache").exists())
+        other = self.base / "other" / repo.name
+        other.mkdir(parents=True)
+        second = Path(self.cli("build", cwd=other).strip())
+        self.assertNotEqual(local, second)
+        self.assertEqual(self.store, second.parent.parent)
+        self.assertIn("Managed caches: 2", self.cli("stats", "--global"))
+        age(local.parent, 8 * DAY)
+        self.cli("gc", "--apply")
+        self.assertFalse(local.exists())
+        self.assertTrue(second.exists() and (root / "global/b").is_dir())
+        self.assertEqual([b"keep", b"keep"], [p.read_bytes() for p in legacy])
+
+    def test_layout_respects_xdg_and_independent_overrides(self):
+        self.use_default_layout()
+        xdg = self.base / "xdg"
+        self.env["XDG_CACHE_HOME"] = str(xdg)
+        global_path = xdg / "zig/global"
+        project_path = xdg / "zig/projects/v1"
+        report = self.cli("doctor")
+        self.assertIn(str(global_path), report)
+        self.assertIn(str(project_path), report)
+        custom = self.base / "custom"
+        report = self.cli("doctor", ZCACHE_HOME=str(custom))
+        self.assertIn(str(custom / "v1"), report)
+        self.assertIn(str(global_path), report)
+        report = self.cli("doctor", ZIG_GLOBAL_CACHE_DIR=str(custom))
+        self.assertIn(str(project_path), report)
+        self.assertIn(str(custom), report)
+        self.assertFalse(custom.exists() or xdg.exists())
+
+    def test_default_global_and_project_collection_are_disjoint(self):
+        root = self.use_default_layout()
+        global_dir, put, _ = self.global_fixture(root / "global")
+        local = self.register("project")
+        data = local / "z" / ("a" * 32)
+        data.parent.mkdir()
+        target = put("z/" + data.name)
+        data.write_bytes(target.read_bytes())
+        age(data, 40 * DAY)
+        self.assertIn("Removed: 1 ZIR", self.cli("global", "gc", "--apply"))
+        self.assertFalse(target.exists())
+        self.assertTrue(data.exists())
+        self.assertIn("must be separate", self.cli("gc", "--apply", status=1, ZIG_GLOBAL_CACHE_DIR=str(root)))
+        self.assertTrue(data.exists())
+        self.assertNotIn(str(local), self.cli("global"))
+        self.assertTrue((global_dir / "p").is_dir())
+
+    def test_misnamed_project_is_not_collected(self):
+        local = self.register("测试 project")
+        self.assertTrue(local.parent.name.startswith("测试_project-"))
+        renamed = local.parent.rename(self.store / ("other-" + local.parent.name[-32:]))
+        age(renamed, 8 * DAY)
+        out = self.cli("gc", "--explain", "--apply")
+        self.assertIn("directory name does not match owner", out)
+        self.assertTrue((renamed / "local").exists())
 
     def test_uncreated_and_overridden_global_cache_boundaries(self):
         alias = self.base / "alias"
@@ -267,23 +358,76 @@ exit "${STATUS:-0}"
         self.assertFalse(local.exists())
         self.assertEqual(self.register("example"), local)
 
+    def add_generations(self, local, sizes):
+        """A complete no-input task and its replacements, newest first."""
+        task = "a" * 32
+        manifest = local / "h" / task
+        manifest.parent.mkdir()
+        manifest.write_bytes(b"\0")
+        text = subprocess.check_output(["zig", "cache-cat", manifest], text=True)
+        current = re.search(r'\.discovered_hash = "(\w{32})"', text)[1]
+        paths, rows = [], []
+        for i, size in enumerate(sizes):
+            key = current if i == 0 else f"{i:032x}"
+            obj = local / "o" / key
+            obj.mkdir(parents=True)
+            with (obj / "payload").open("wb") as f:
+                f.truncate(size)
+            paths.append(obj)
+            rows.append(f"{task} {key} {1 if i else 0}\n")
+        data = "".join(rows).encode()
+        (local / ".zig-cache-history-v1").write_bytes(hashlib.sha256(data).hexdigest().encode() + b"\n" + data)
+        return paths
+
     def test_automatic_budget_pressure_respects_lru_and_cooldown(self):
         oldest, newer, recent = [self.register(n) for n in ("old", "new", "recent")]
-        for cache in (oldest, newer, recent):
-            (cache / "data").write_bytes(b"x" * 450000)
+        current, previous = self.add_generations(oldest, [100000, 350000])
+        newer_pair = self.add_generations(newer, [100000, 350000])
+        (recent / "data").write_bytes(b"x" * 450000)
         age(oldest.parent, 7200)
         age(newer.parent, 4000)
         self.env["ZCACHE_MAX_MIB"] = "1"
         self.register("recent")
-        self.assertTrue(oldest.exists(), "pressure check should be throttled")
+        self.assertTrue(previous.exists(), "pressure check should be throttled")
         self.assertIn("Over budget by", self.cli("stats"))
         age(self.store / ".last-gc", 600)
         self.cli("build", cwd=self.base / "recent", STATUS="23", status=23)
-        self.assertTrue(oldest.exists())
+        self.assertTrue(previous.exists())
         self.register("recent")
-        self.assertFalse(oldest.exists())
-        self.assertTrue(newer.exists() and recent.exists())
+        self.assertFalse(previous.exists())
+        self.assertTrue(current.exists() and all(p.exists() for p in newer_pair) and recent.exists())
         self.assertNotIn("Over budget by", self.cli("stats"))
+
+    def test_idle_budget_preserves_current_and_stops_when_satisfied(self):
+        local = self.register("example")
+        current, previous, older = self.add_generations(local, [600000, 300000, 300000])
+        age(local.parent, 7200)
+        small = dict(ZCACHE_MAX_MIB="1")
+        # Even when replaced more than 24h ago, the backup is only eligible
+        # while under pressure. Removing generation 3 is sufficient here.
+        preview = self.cli("gc", "--explain", **small)
+        self.assertIn("Generation 3", preview)
+        self.assertIn(f"Keep {previous.name}  pressure relieved", preview)
+        self.assertNotIn("Whole cache", preview)
+        self.assertTrue(older.exists())
+        self.cli("gc", "--apply", **small)
+        self.assertFalse(older.exists())
+        self.assertTrue(current.exists() and previous.exists())
+        # A 1 MiB excess cannot force a cold build even when the latest
+        # generation alone is larger than the store's entire budget.
+        with (current / "payload").open("wb") as f:
+            f.truncate(2 * 1024**2)
+        self.assertNotIn("Would remove", self.cli("gc", ZCACHE_KEEP_GENERATIONS="2", **small))
+        self.assertNotIn("Would remove", self.cli("gc"))
+        age(local.parent, 3500)
+        self.assertNotIn("Would remove", self.cli("gc", **small))
+        age(local.parent, 7200)
+        self.assertIn("Generation 2", self.cli("gc", "--apply", "--explain", **small))
+        self.assertFalse(previous.exists())
+        again = self.cli("gc", "--apply", **small)
+        self.assertIn("Over budget by 1.0 MiB", again)
+        self.assertIn("Removed: 0.0 MiB", again)
+        self.assertTrue(current.exists())
 
     def test_budget_check_cannot_delay_hourly_expiry(self):
         old = self.register("old")
@@ -376,6 +520,7 @@ exit "${STATUS:-0}"
         obj = local / "o" / ("b" * 32)
         obj.mkdir(parents=True)
         (obj / "app_zcu.o").write_bytes(b"a" * 1100000)
+        age(local.parent, 7200)
         self.assertIn("IncompleteManifest", self.cli("gc", "--apply", ZCACHE_MAX_MIB="1"))
         self.assertTrue(obj.exists())
 
@@ -699,12 +844,13 @@ exit "${STATUS:-0}"
         self.assertEqual(before, snapshot())
         self.env.pop("ZIG_GLOBAL_CACHE_DIR", None)
         xdg = self.base / "xdg"
-        self.assertIn(str(xdg / "zig"), self.cli("global", XDG_CACHE_HOME=str(xdg)))
+        self.assertIn(str(xdg / "zig/global"), self.cli("global", XDG_CACHE_HOME=str(xdg)))
         self.assertFalse(xdg.exists())
 
-    def global_fixture(self):
-        root = self.base / "global cache"
-        self.env["ZIG_GLOBAL_CACHE_DIR"] = str(root)
+    def global_fixture(self, root=None):
+        if root is None:
+            root = self.base / "global cache"
+            self.env["ZIG_GLOBAL_CACHE_DIR"] = str(root)
         for sub in ["z", "h", "p", "o", "tmp", "b/" + "0" * 32]:
             (root / sub).mkdir(parents=True)
         (root / "b" / ("0" * 32) / "builtin.zig").write_text(
@@ -1320,7 +1466,8 @@ exit "${STATUS:-0}"
         self.assertNotIn("Trace (24h)", self.cli("stats"))
         self.assertNotIn("Would remove", self.cli("gc", real=True))
         self.cli("gc", "--apply", real=True, ZCACHE_MAX_MIB="1")
-        self.assertFalse(local.exists())
+        self.assertTrue((local / "o" / fourth).is_dir())
+        self.assertFalse((local / "o" / first).exists())
 
     def test_pressure_retires_old_test_runs_without_losing_warm_hits(self):
         repo = self.base / "testruns"
@@ -1361,6 +1508,11 @@ exit "${STATUS:-0}"
         self.assertFalse(binary.exists())
         self.assertEqual((inode, 0), (ref.stat().st_ino, ref.stat().st_size))
         self.assertEqual(3, len(list(local.glob("o/*/test"))))
+        age(local.parent, 7200)
+        self.assertIn("superseded test executable", self.cli("gc", "--apply", "--explain", real=True, **small))
+        self.assertEqual(2, len(list(local.glob("o/*/test"))))
+        warm = self.cli("build", "test", "--summary", "all", cwd=repo, real=True)
+        self.assertEqual(2, warm.count("run test cached"))
         # Two other changes under per-build collection cannot accumulate
         # additional copies. Reverting to an evicted version must also work.
         for i in (3, 4, 0):
@@ -1386,6 +1538,7 @@ exit "${STATUS:-0}"
         small = dict(ZCACHE_MAX_MIB="1", ZCACHE_KEEP_GENERATIONS="1")
         self.assertNotIn(key, self.cli("gc", real=True, **small))
         main.write_text(main.read_text().replace("old", "alt"))
+        age(local.parent, 7200)
         self.assertNotIn(key, self.cli("gc", real=True, ZCACHE_MAX_MIB="1"))
         extra = old.parent / "extra"
         extra.write_text("unknown")
@@ -1528,6 +1681,17 @@ exit "${STATUS:-0}"
         self.assertTrue(foreign.exists())
         self.assertNotIn("Would remove", self.cli("gc", real=True))
         self.assertIn("cached", build(other, b"third"))
+        # The same cache remains warm after an idle, over-budget sweep.
+        age(local.parent, 7200)
+        plan = self.cli("gc", "--explain", real=True)
+        self.assertIn("Generation 2", plan)
+        self.assertNotIn("Whole cache", plan)
+        self.assertEqual(2, len(list(local.glob("o/*/demo"))))
+        applied = self.cli("gc", "--apply", "--explain", real=True)
+        self.assertIn("Over budget by", applied)
+        self.assertEqual(1, len(list(local.glob("o/*/demo"))))
+        self.assertTrue(foreign.exists() and history.is_file())
+        self.assertRegex(build(other, b"third"), r"compile exe demo .*cached")
         build(repo, b"first")
         self.assertFalse((repo / ".zig-cache").exists())
 

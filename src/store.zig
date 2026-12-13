@@ -45,13 +45,41 @@ fn sharedIdentity(app: c.App, base: Str) !Str {
     return std.fmt.allocPrint(app.alloc, "git {s}\n{s}", .{ common, base[top.len..] });
 }
 
-pub fn describe(app: c.App, version: Str, base: Str) !Str {
+pub const Description = struct {
+    metadata: Str,
+    key: Key,
+    name: Str,
+};
+
+// Use the common repository's name for shared checkouts. A nested package
+// uses its own basename. The full identity digest still distinguishes clones.
+fn directoryName(a: std.mem.Allocator, identity: Str, key: Key) !Str {
+    var project_path = identity;
+    if (std.mem.cutPrefix(u8, identity, "git ")) |shared| {
+        const common, const sub = std.mem.cutScalar(u8, shared, '\n') orelse return error.UnownedCache;
+        project_path = if (sub.len > 0) sub else path.dirname(common) orelse common;
+    }
+    const base = std.mem.trimStart(u8, path.basename(project_path), ".- ");
+    var end = @min(base.len, 80);
+    while (end < base.len and end > 0 and base[end] & 0xc0 == 0x80) end -= 1;
+    const label = if (end > 0 and std.unicode.utf8ValidateSlice(base[0..end])) base[0..end] else "project";
+    const name = try std.fmt.allocPrint(a, "{s}-{s}", .{ label, &key });
+    for (name[0..label.len]) |*ch| {
+        if (ch.* < 128 and !std.ascii.isAlphanumeric(ch.*) and ch.* != '.' and ch.* != '-' and ch.* != '_')
+            ch.* = '_';
+    }
+    return name;
+}
+
+pub fn describe(app: c.App, version: Str, base: Str) !Description {
     if (std.mem.findAny(u8, base, "\r\n") != null) return error.UnsupportedPath;
     const identity = if (c.eq(app.env.get("ZCACHE_WORKTREES") orelse "0", "1"))
         sharedIdentity(app, base) catch base
     else
         base;
-    return std.fmt.allocPrint(app.alloc, magic ++ "{s}\n{s}", .{ version, identity });
+    const metadata = try std.fmt.allocPrint(app.alloc, magic ++ "{s}\n{s}", .{ version, identity });
+    const key = keyFor(metadata);
+    return .{ .metadata = metadata, .key = key, .name = try directoryName(app.alloc, identity, key) };
 }
 
 pub fn keyFor(metadata: Str) Key {
@@ -61,10 +89,18 @@ pub fn keyFor(metadata: Str) Key {
 }
 
 pub const Info = struct {
+    name: Str,
     version: Str,
     label: Str,
     used: std.Io.Timestamp,
 };
+
+pub fn directoryKey(name: Str) ?Key {
+    if (name.len < 34 or name[name.len - 33] != '-') return null;
+    const suffix = name[name.len - 32 ..];
+    if (!c.isHash(suffix)) return null;
+    return suffix[0..32].*;
+}
 
 pub fn verify(app: c.App, dir: Dir, key: Key) !Info {
     const st = try dir.statFile(app.io, "owner", .{ .follow_symlinks = false });
@@ -78,34 +114,34 @@ pub fn verify(app: c.App, dir: Dir, key: Key) !Info {
     const pos = std.mem.findScalar(u8, rest, '\n') orelse return error.UnownedCache;
     _ = std.SemanticVersion.parse(rest[0..pos]) catch return error.UnownedCache;
     const label = rest[pos + 1 ..];
+    const name = try directoryName(app.alloc, label, key);
     for (label) |*ch| if (ch.* < 32 or ch.* == 127) {
         ch.* = ' ';
     };
-    return .{ .version = rest[0..pos], .label = label, .used = (try dir.stat(app.io)).mtime };
+    return .{ .name = name, .version = rest[0..pos], .label = label, .used = (try dir.stat(app.io)).mtime };
 }
 
-fn initialize(app: c.App, root: Dir, key: Key, metadata: Str) !void {
+fn initialize(app: c.App, root: Dir, desc: Description) !void {
     // Serialize only the first registration of a project. Never claim an
     // existing directory with missing or mismatched ownership metadata.
     const lock = lockFile(root);
     try lock.lock(app.io, .exclusive);
     defer lock.unlock(app.io);
-    root.createDir(app.io, &key, .fromMode(0o700)) catch |err| switch (err) {
+    root.createDir(app.io, desc.name, .fromMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => return,
         else => return err,
     };
-    const dir = try root.openDir(app.io, &key, c.open_options);
+    const dir = try root.openDir(app.io, desc.name, c.open_options);
     defer dir.close(app.io);
     var file = try dir.createFileAtomic(app.io, "owner", .{});
     defer file.deinit(app.io);
-    try file.file.writeStreamingAll(app.io, metadata);
+    try file.file.writeStreamingAll(app.io, desc.metadata);
     try file.link(app.io);
 }
 
 // A migration needs the same permanent lock anchor as builds and GC, but
 // must never create local/ or update last use while inspecting a destination.
-pub fn openEntry(app: c.App, metadata: Str, create: bool) !?Dir {
-    const key = keyFor(metadata);
+pub fn openEntry(app: c.App, desc: Description, create: bool) !?Dir {
     if (create) _ = try Dir.cwd().createDirPathStatus(app.io, app.root, .fromMode(0o700));
     const root = Dir.cwd().openDir(app.io, app.root, c.open_options) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -113,12 +149,12 @@ pub fn openEntry(app: c.App, metadata: Str, create: bool) !?Dir {
     };
     defer root.close(app.io);
     if (create) {
-        if (root.access(app.io, try app.join(&.{ &key, "owner" }), .{})) |_| {} else |err| switch (err) {
-            error.FileNotFound => try initialize(app, root, key, metadata),
+        if (root.access(app.io, try app.join(&.{ desc.name, "owner" }), .{})) |_| {} else |err| switch (err) {
+            error.FileNotFound => try initialize(app, root, desc),
             else => return err,
         }
     }
-    return root.openDir(app.io, &key, c.open_options) catch |err| switch (err) {
+    return root.openDir(app.io, desc.name, c.open_options) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
@@ -126,13 +162,12 @@ pub fn openEntry(app: c.App, metadata: Str, create: bool) !?Dir {
 
 pub const origin = ".zig-cache-origin-v1";
 
-pub fn acquire(app: c.App, metadata: Str) !Dir {
-    const key = keyFor(metadata);
-    const dir = try openEntry(app, metadata, true) orelse return error.UnownedCache;
+pub fn acquire(app: c.App, desc: Description) !Dir {
+    const dir = try openEntry(app, desc, true) orelse return error.UnownedCache;
     errdefer dir.close(app.io);
     const lock = lockFile(dir);
     try lock.lock(app.io, .shared);
-    _ = try verify(app, dir, key);
+    _ = try verify(app, dir, desc.key);
     if (dir.createDir(app.io, "local", .fromMode(0o700))) |_| {
         // A newly created cache cannot inherit an evicted cache's origin.
         dir.deleteFile(app.io, origin) catch |err| if (err != error.FileNotFound) return err;

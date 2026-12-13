@@ -51,7 +51,7 @@ fn inspect(app: c.App, parent: Dir, name: Str, full: bool) !State {
     return .{ .present = 0 };
 }
 
-fn managedState(app: c.App, desc: Str, full: bool) !State {
+fn managedState(app: c.App, desc: store.Description, full: bool) !State {
     const entry = try store.openEntry(app, desc, false) orelse return .missing;
     defer entry.close(app.io);
     if (full) {
@@ -61,7 +61,7 @@ fn managedState(app: c.App, desc: Str, full: bool) !State {
         // before deciding whether to start a native build.
         try store.lockFile(entry).lock(app.io, .shared);
     }
-    _ = try store.verify(app, entry, store.keyFor(desc));
+    _ = try store.verify(app, entry, desc.key);
     if (!full) {
         const st = entry.statFile(app.io, "local", .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => return .missing,
@@ -77,7 +77,7 @@ fn routeNative(policy: Policy, managed: State, native: State) bool {
     return policy == .preserve and managed == .missing and native == .present and native.present > 0;
 }
 
-pub fn preserve(app: c.App, base: Str, desc: Str) !bool {
+pub fn preserve(app: c.App, base: Str, desc: store.Description) !bool {
     const policy = try Policy.read(app);
     if (policy == .managed) return false;
     const managed = try managedState(app, desc, false);
@@ -91,9 +91,8 @@ pub fn report(app: c.App, version: Str, path: Str) !void {
     defer dir.close(app.io);
     const base = try store.findProject(app, try dir.realPathFileAlloc(app.io, ".", app.alloc));
     const desc = try store.describe(app, version, base);
-    const key = store.keyFor(desc);
     const source = try app.join(&.{ base, ".zig-cache" });
-    const dest = try app.join(&.{ app.root, &key, "local" });
+    const dest = try app.join(&.{ app.root, desc.name, "local" });
     const policy = try Policy.read(app);
     const native = try inspect(app, Dir.cwd(), source, true);
     const managed = try managedState(app, desc, true);

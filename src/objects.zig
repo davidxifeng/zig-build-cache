@@ -14,12 +14,14 @@ pub const Object = struct {
     bytes: u64,
     proof: history.Proof,
     last_seen: ?i64,
+    pressure_only: bool,
 
     pub fn since(self: Object) i64 {
         return @max(self.proof.replaced, self.last_seen orelse 0);
     }
 
     fn older(_: void, a: Object, b: Object) bool {
+        if (a.pressure_only != b.pressure_only) return !a.pressure_only;
         if (a.since() == b.since()) return std.mem.lessThan(u8, &a.key, &b.key);
         return a.since() < b.since();
     }
@@ -48,9 +50,7 @@ pub const Plan = struct {
     live_tmp: std.AutoHashMapUnmanaged(@import("scratch.zig").Key, void),
 };
 
-pub const Context = struct { dir: c.Dir, key: Hash, label: Str };
-
-pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage, locks: *manifest.Locks, explain: bool, ctx: Context) !Plan {
+pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage, locks: *manifest.Locks, explain: bool, ctx: pressure.Context) !Plan {
     var tracked: u64 = 0;
     const snapshot = try manifest.Snapshot.read(app, cache, locks);
     if (explain and snapshot.unfinished.count() > 0) {
@@ -60,12 +60,11 @@ pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage,
     }
     const proofs = try history.proofs(app, cache, objects, &snapshot);
     const extra: pressure.Plan = if (locks.pressure)
-        try pressure.Plan.collect(app, ctx.dir, cache, objects, ctx.key, ctx.label, &snapshot, locks, &proofs, usage)
+        try pressure.Plan.collect(app, ctx, cache, objects, &snapshot, locks, &proofs, usage)
     else
         .{};
     var selected: std.AutoHashMapUnmanaged(Hash, void) = .empty;
     for (extra.items) |item| try selected.put(app.alloc, item.key, {});
-    const keep = try app.generations();
     var result: std.ArrayList(Object) = .empty;
     var iter = objects.iterate();
     while (try iter.next(app.io)) |entry| {
@@ -94,15 +93,21 @@ pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage,
             if (explain) try app.print("  Keep {s}  no recorded replacement\n", .{&key});
             continue;
         };
-        if (proof.generation <= keep) {
-            if (explain) try app.print("  Keep {s}  generation {d} of {s} (keep {d})\n", .{ &key, proof.generation, &proof.input, keep });
+        if (proof.generation <= ctx.keep) {
+            if (explain) try app.print("  Keep {s}  generation {d} of {s} (keep {d})\n", .{ &key, proof.generation, &proof.input, ctx.keep });
             continue;
         }
         const bytes = try flatSize(app, objects, key) orelse {
             if (explain) try app.print("  Keep {s}  empty or non-regular output\n", .{&key});
             continue;
         };
-        try result.append(app.alloc, .{ .key = key, .bytes = bytes, .proof = proof, .last_seen = if (hit) |use| use.last else null });
+        try result.append(app.alloc, .{
+            .key = key,
+            .bytes = bytes,
+            .proof = proof,
+            .last_seen = if (hit) |use| use.last else null,
+            .pressure_only = proof.generation <= ctx.normal_keep,
+        });
     }
     std.mem.sort(Object, result.items, {}, Object.older);
     return .{ .items = result.items, .tracked = tracked, .live_tmp = snapshot.live_tmp, .pressure = extra };
@@ -110,13 +115,12 @@ pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage,
 
 // Counts describe the references before a sweep. Use gc --explain to see
 // which stale tasks pressure could invalidate.
-pub fn report(app: c.App, cache: c.Dir, now: i64) !void {
+pub fn report(app: c.App, cache: c.Dir, now: i64, keep: usize) !void {
     const o = try cache.openDir(app.io, "o", c.open_options);
     defer o.close(app.io);
     const snapshot = try manifest.Snapshot.forStats(app, cache);
     const proofs = try history.proofs(app, cache, o, &snapshot);
     const traces = try @import("usage.zig").load(app, cache, now);
-    const keep = try app.generations();
     var referenced: u64 = 0;
     var unknown: u64 = 0;
     var retained: u64 = 0;

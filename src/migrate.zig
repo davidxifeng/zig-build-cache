@@ -87,11 +87,11 @@ fn validate(app: c.App, cache: Dir, locks: *manifest.Locks) !Inventory {
     return error.NoMatchingObjects;
 }
 
-fn lockEntry(app: c.App, desc: Str, create: bool) !?Dir {
+fn lockEntry(app: c.App, desc: store.Description, create: bool) !?Dir {
     const dir = try store.openEntry(app, desc, create) orelse return null;
     errdefer dir.close(app.io);
     if (!try store.lockFile(dir).tryLock(app.io, .exclusive)) return error.CacheBusy;
-    _ = try store.verify(app, dir, store.keyFor(desc));
+    _ = try store.verify(app, dir, desc.key);
     return dir;
 }
 
@@ -123,11 +123,11 @@ fn migrate(app: c.App, compiler: Str, direction: Direction, apply: bool, path: S
     const source = try app.join(&.{ base, native });
     try @import("cache_paths.zig").check(app, source, &.{});
     const desc = try store.describe(app, compiler, base);
-    const key = store.keyFor(desc);
+    const key = desc.key;
     if (plan) |expected| {
         if (!c.eq(expected.source.project, base) or !c.eq(&expected.key, &key)) return error.SourceChanged;
     }
-    const dest = try app.join(&.{ app.root, &key, managed });
+    const dest = try app.join(&.{ app.root, desc.name, managed });
     const adopting = direction == .adopt;
     if (!adopting) try requireAbsent(app, project, native);
     if (!try store.lockFile(project).tryLock(app.io, .exclusive)) return error.CacheBusy;
@@ -240,7 +240,7 @@ fn batch(app: c.App, compiler: Str, apply: bool, roots: []const Str) !u8 {
             blocked += 1;
             continue;
         };
-        const key = store.keyFor(desc);
+        const key = desc.key;
         const count = try counts.getOrPut(app.alloc, key);
         if (!count.found_existing) count.value_ptr.* = 0;
         count.value_ptr.* += 1;
