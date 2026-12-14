@@ -11,7 +11,7 @@ const Dir = c.Dir;
 const Str = c.Str;
 const native = ".zig-cache";
 const managed = "local";
-const indexes = [_]Str{ @import("history.zig").filename, @import("usage.zig").filename };
+const indexes = [_]Str{ @import("history.zig").filename, @import("usage.zig").filename, @import("reclaim.zig").filename };
 
 pub const Direction = enum { adopt, restore };
 

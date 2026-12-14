@@ -4,6 +4,7 @@
 const std = @import("std");
 const c = @import("common.zig");
 const disk = @import("disk.zig");
+const reclaim = @import("reclaim.zig");
 const schedule = @import("schedule.zig");
 const store = @import("store.zig");
 const manifest = @import("manifest.zig");
@@ -42,6 +43,7 @@ const Sweep = struct {
     total: u64 = 0,
     removed: u64 = 0,
     busy: usize = 0,
+    metrics: schedule.Metrics = .{},
 
     // Both targets are satisfied by the same removals. Do not add the
     // shortfall to the amount already required by the size budget.
@@ -68,10 +70,12 @@ const Sweep = struct {
                 continue;
             }
             const info = store.verify(app, dir, key) catch {
+                self.metrics.invalid_metadata += 1;
                 if (self.explain) try app.print("Skip {s}  unverified owner\n", .{entry.name});
                 continue;
             };
             if (!c.eq(entry.name, info.name)) {
+                self.metrics.invalid_metadata += 1;
                 if (self.explain) try app.print("Skip {s}  directory name does not match owner\n", .{entry.name});
                 continue;
             }
@@ -99,6 +103,7 @@ const Sweep = struct {
             if (info.used.nanoseconds == entry.info.used.nanoseconds) return dir;
         }
         dir.close(io);
+        self.metrics.changed_projects += 1;
         if (self.explain) try self.app.print("Skip {s}  active or rebuilt during scan\n", .{entry.info.label});
         return null;
     }
@@ -146,6 +151,7 @@ const Sweep = struct {
             if (self.explain) try app.print("  Temporary Zig object unchanged for 24h\n", .{});
             if (self.mode != .preview) try item.remove(app, tmp) else try item.check(app, tmp);
             try self.account(name, item.stat.size, entry.info.label);
+            self.metrics.scratch_bytes += item.stat.size;
             entry.bytes -|= item.stat.size;
         }
     }
@@ -157,6 +163,7 @@ const Sweep = struct {
         const local = try dir.openDir(app.io, "local", c.open_options);
         defer local.close(app.io);
         const o = local.openDir(app.io, "o", c.open_options) catch {
+            self.metrics.unsupported_projects += 1;
             if (self.explain) try app.print("  Skip object analysis: no usable object directory\n", .{});
             return;
         };
@@ -166,18 +173,33 @@ const Sweep = struct {
         var scratch = app;
         scratch.alloc = arena.allocator();
         const traces = usage.load(scratch, local, self.now) catch {
+            self.metrics.invalid_metadata += 1;
             if (self.mode != .automatic) try app.print("Skipped object analysis for {s} (InvalidUsage)\n", .{entry.info.label});
             return;
         };
         if (self.explain) try traces.summary().report(app);
-        var locks: manifest.Locks = .{ .pressure = self.needsSpace(), .apply = self.mode != .preview };
+        var state = reclaim.State.load(scratch, local, self.now) catch {
+            self.metrics.invalid_metadata += 1;
+            if (self.mode != .automatic) try app.print("Skipped object analysis for {s} (InvalidReclaimIndex)\n", .{entry.info.label});
+            return;
+        };
+        var locks: manifest.Locks = .{ .pressure = self.needsSpace(), .apply = self.mode != .preview, .retiring = state.due() };
         defer locks.release(scratch);
         var plan = objects.candidates(scratch, local, o, &traces, &locks, self.explain, .{
             .dir = dir,
             .key = entry.key,
             .label = entry.info.label,
             .keep = self.generations,
+            .state = &state,
+            .metrics = &self.metrics,
+            .explain = self.explain,
         }) catch |err| {
+            switch (err) {
+                error.WouldBlock => self.metrics.locked_manifests += 1,
+                error.SourceChanged => self.metrics.changed_projects += 1,
+                error.NoManifests => self.metrics.unsupported_projects += 1,
+                else => self.metrics.invalid_metadata += 1,
+            }
             if (self.mode != .automatic) try app.print("Skipped object analysis for {s} ({s})\n", .{ entry.info.label, @errorName(err) });
             return;
         };
@@ -197,6 +219,7 @@ const Sweep = struct {
                 obj.proof.generation, &obj.proof.input, if (expired) "superseded for 24h" else if (pressure) "over trace budget" else self.pressureReason(),
             });
             try self.remove(o, &obj.key, obj.bytes, entry.info.label);
+            self.metrics.generation_bytes += obj.bytes;
             entry.bytes -|= obj.bytes;
             if (obj.last_seen != null) plan.tracked -|= obj.bytes;
         }
@@ -205,8 +228,11 @@ const Sweep = struct {
                 if (self.explain) try app.print("  Keep {s}  pressure relieved\n", .{&item.key});
                 continue;
             }
-            const bytes = plan.pressure.process(scratch, local, o, &locks, i) catch |err| switch (err) {
-                error.WouldBlock => continue,
+            const bytes = plan.pressure.process(scratch, local, o, &locks, &state, i) catch |err| switch (err) {
+                error.WouldBlock => {
+                    self.metrics.locked_outputs += 1;
+                    continue;
+                },
                 else => return err,
             };
             if (self.explain) {
@@ -214,6 +240,8 @@ const Sweep = struct {
                     .changed_source => "changed Zig source",
                     .changed_history => "older generation of changed Zig source",
                     .superseded_test => "superseded test executable",
+                    .superseded_strip => "superseded strip chain",
+                    .orphan => "confirmed unreferenced pair",
                     .adopted_output => "pre-adoption compiler output",
                 };
                 try app.print("  Pressure: {s}  {s}\n", .{ reason, item.name });
@@ -221,9 +249,21 @@ const Sweep = struct {
                     if (maybe) |input| try app.print("    {s} h/{s}\n", .{ if (locks.apply) "Invalidated" else "Would invalidate", &input });
                 }
             }
+            switch (item.reason) {
+                .superseded_test => self.metrics.test_bytes += bytes,
+                .superseded_strip => self.metrics.strip_bytes += bytes,
+                .orphan => self.metrics.orphan_bytes += bytes,
+                .changed_source, .changed_history => self.metrics.stale_bytes += bytes,
+                .adopted_output => self.metrics.adopted_bytes += bytes,
+            }
             try self.account(&item.key, bytes, entry.info.label);
             entry.bytes -|= bytes;
         }
+        const pruned = try state.prune(scratch, local, o, &locks);
+        self.metrics.pruned_manifests += pruned;
+        if (pruned > 0 and self.mode != .automatic)
+            try app.print("  {s} {d} GC-created empty manifests\n", .{ if (locks.apply) "Pruned" else "Would prune", pruned });
+        if (locks.apply) try state.save(scratch, local);
     }
 
     fn evict(self: *Sweep, entry: Entry) !void {
@@ -247,6 +287,7 @@ const Sweep = struct {
             } else try self.app.print("  Whole cache: low disk space, least recently used\n", .{});
         }
         try self.remove(dir, "local", entry.bytes, entry.info.label);
+        self.metrics.project_bytes += entry.bytes;
         if (self.mode != .preview) {
             dir.deleteFile(self.app.io, store.origin) catch |err| if (err != error.FileNotFound) return err;
         }
@@ -294,7 +335,10 @@ const Sweep = struct {
                     entry.bytes = 0;
                 } else if (manifest.supported(compiler) and c.eq(entry.info.version, compiler)) {
                     try self.trim(entry);
-                } else if (self.explain) try self.app.print("  Skip object analysis: compiler mismatch\n", .{});
+                } else {
+                    self.metrics.unsupported_projects += 1;
+                    if (self.explain) try self.app.print("  Skip object analysis: compiler mismatch\n", .{});
+                }
             }
             // The opt-in disk reserve alone can justify early whole-project
             // eviction. Stop once it is met, even if the store is over budget.
@@ -350,6 +394,7 @@ pub fn run(app: c.App, mode: Mode, compiler: Str, explain: bool) !void {
         if (minimum > 0) space = disk.Space.measure(app, minimum);
     }
     var collector = Sweep{ .app = app, .mode = mode, .explain = explain, .root = root, .now = now, .limit = limit, .generations = generations, .shortfall = space.shortfall() };
+    const start = std.Io.Timestamp.now(app.io, .awake);
     const entries = try collector.inventory();
     // Reuse the locked inventory when a pressure check needs a full sweep.
     if (action == .probe and !collector.needsSpace()) return schedule.record(app, root, null);
@@ -362,6 +407,8 @@ pub fn run(app: c.App, mode: Mode, compiler: Str, explain: bool) !void {
         try app.print("After GC. ", .{});
         try disk.Space.measure(app, minimum).report(app);
     }
+    const elapsed = std.Io.Timestamp.now(app.io, .awake).nanoseconds - start.nanoseconds;
+    collector.metrics.elapsed_ms = @intCast(@divTrunc(@max(0, elapsed), std.time.ns_per_ms));
     if (mode == .automatic) try schedule.record(app, root, .{
         .unix_seconds = app.now(),
         .before_bytes = before,
@@ -369,6 +416,7 @@ pub fn run(app: c.App, mode: Mode, compiler: Str, explain: bool) !void {
         .after_bytes = collector.total,
         .budget_bytes = limit,
         .busy_projects = collector.busy,
+        .metrics = collector.metrics,
     });
 }
 

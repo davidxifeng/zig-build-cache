@@ -1,10 +1,13 @@
 //! A second pass for busy, over-budget projects. It can invalidate a stale
-//! compiler task or a leaf test-run record, never a general dependency tree.
+//! compiler task or a verified leaf step, never a general dependency tree.
 const std = @import("std");
 const c = @import("common.zig");
 const manifest = @import("manifest.zig");
 const history = @import("history.zig");
 const store = @import("store.zig");
+const reclaim = @import("reclaim.zig");
+const strip = @import("strip.zig");
+const Metrics = @import("schedule.zig").Metrics;
 const index = @import("index.zig");
 const Usage = @import("usage.zig").Usage;
 const Payload = @import("global_payload.zig").Payload;
@@ -48,11 +51,31 @@ fn sourceDigest(app: c.App, parent: c.Dir, path: c.Str) !Cache.BinDigest {
     return error.InvalidPath;
 }
 
+const Consumer = struct {
+    input: Hash,
+    name: c.Str,
+    size: u64,
+    mtime: i64,
+    single: bool,
+
+    fn matches(self: Consumer, payload: *const Payload) bool {
+        for (payload.parts[0..payload.len]) |part| {
+            if (part.kind == .executable and c.eq(self.name, part.name) and
+                self.size == part.stat.size and (self.mtime == 0 or self.mtime == part.stat.mtime.nanoseconds)) return true;
+        }
+        return false;
+    }
+};
+
+fn isTest(name: c.Str) bool {
+    return c.eq(name, "test") or std.mem.startsWith(u8, name, "test-") or std.mem.endsWith(u8, name, "-test");
+}
+
 const Graph = struct {
     owners: Map = .empty,
     stale: Set = .empty,
     veto: Set = .empty,
-    runs: Map = .empty,
+    runs: std.AutoHashMapUnmanaged(Hash, Consumer) = .empty,
     sources: std.StringHashMapUnmanaged(?Cache.BinDigest) = .empty,
 
     fn changed(self: *Graph, app: c.App, project: c.Dir, path: c.Str, file: *const Cache.Manifest.File) !bool {
@@ -73,7 +96,7 @@ const Graph = struct {
     fn extraInput(flags: Cache.Manifest.File.Flags, path: c.Str) bool {
         if (flags.is_directory or flags.metadata_only) return false;
         const name = std.fs.path.basename(path);
-        if (name.len == 0 or c.eq(name, "test") or c.eq(name, ".") or c.eq(name, "..")) return false;
+        if (name.len == 0 or isTest(name) or c.eq(name, ".") or c.eq(name, "..")) return false;
         if (flags.prefix == 0) return std.fs.path.isAbsolute(path);
         if (flags.prefix != 2 or path.len <= 35 or !c.eq(path[0..2], "o/") or
             !c.isHash(path[2..34]) or path[34] != '/') return false;
@@ -94,7 +117,7 @@ const Graph = struct {
             if (try rec.file.readPositionalAll(app.io, buf.items, 0) != rec.stat.size or
                 !c.sameStat(rec.stat, try rec.file.stat(app.io))) return error.SourceChanged;
             var pos: usize = 0;
-            var test_key: ?Hash = null;
+            var first: ?Hash = null;
             const File = Cache.Manifest.File;
             while (pos < buf.items.len - 1) {
                 const off: File.Offset = @fromBackingInt(@intCast(pos));
@@ -106,14 +129,26 @@ const Graph = struct {
                         try self.stale.put(a, input, {});
                 }
                 if (file.flags.prefix == 2 and !file.flags.is_directory and !file.flags.metadata_only and
-                    path.len == 39 and pos == File.sizeOf(path.len) and
-                    c.eq(path[0..2], "o/") and c.isHash(path[2..34]) and c.eq(path[34..], "/test"))
+                    path.len > 35 and pos == File.sizeOf(path.len) and
+                    c.eq(path[0..2], "o/") and c.isHash(path[2..34]) and path[34] == '/' and
+                    c.eq(std.fs.path.basename(path), path[35..]))
                 {
-                    test_key = path[2..34].*;
+                    const key = path[2..34].*;
+                    first = key;
+                    const consumer = Consumer{
+                        .input = input,
+                        .name = try a.dupe(u8, path[35..]),
+                        .size = file.size,
+                        .mtime = file.mtime,
+                        .single = pos == buf.items.len - 1,
+                    };
+                    // The first reference is special only for a verified leaf.
+                    // A second consumer always vetoes the exception.
+                    if (try self.runs.fetchPut(a, key, consumer) != null) try self.veto.put(a, key, {});
                     continue;
                 }
-                if (test_key) |key| {
-                    if (!extraInput(file.flags, path)) try self.veto.put(a, key, {});
+                if (first) |key| {
+                    if (!isTest(self.runs.get(key).?.name) or !extraInput(file.flags, path)) try self.veto.put(a, key, {});
                 }
                 var parts = std.mem.tokenizeScalar(u8, path, '/');
                 var under_o = false;
@@ -121,9 +156,6 @@ const Graph = struct {
                     if (under_o and c.isHash(part)) try self.veto.put(a, part[0..32].*, {});
                     under_o = c.eq(part, "o");
                 }
-            }
-            if (test_key) |key| {
-                if ((try self.runs.fetchPut(a, key, input)) != null) try self.veto.put(a, key, {});
             }
         }
     }
@@ -135,6 +167,9 @@ test "leaf test runs accept regular file inputs and reject ambiguous dependencie
     var flags: Cache.Manifest.File.Flags = .{ .prefix = 2, .is_directory = false, .metadata_only = false };
     try expect(Graph.extraInput(flags, object ++ "fixture.bin"));
     try expect(!Graph.extraInput(flags, object ++ "test"));
+    try expect(!Graph.extraInput(flags, object ++ "test-pkg-core"));
+    try expect(isTest("core-test"));
+    try expect(!isTest("contest"));
     try expect(!Graph.extraInput(flags, object ++ "../other"));
     try expect(!Graph.extraInput(flags, "o/bad/fixture.bin"));
     flags.prefix = 0;
@@ -150,7 +185,7 @@ test "leaf test runs accept regular file inputs and reject ambiguous dependencie
 fn adoptionTime(app: c.App, dir: c.Dir, local: c.Dir, key: Hash, label: c.Str) !?i128 {
     const origin = try index.read(app, dir, store.origin) orelse return null;
     const expected = try std.fmt.allocPrint(app.alloc, "{s}\n{s}\n{d}", .{ &key, &store.keyFor(label), (try local.stat(app.io)).inode });
-    if (!c.eq(origin, expected)) return null;
+    if (!c.eq(origin, expected)) return error.InvalidOrigin;
     return (try dir.statFile(app.io, store.origin, .{ .follow_symlinks = false })).mtime.nanoseconds;
 }
 
@@ -161,7 +196,33 @@ fn emptyLeaf(app: c.App, o: c.Dir, output: Hash) bool {
     return (it.next(app.io) catch return false) == null;
 }
 
-const Reason = enum { superseded_test, changed_history, changed_source, adopted_output };
+const Reason = enum { superseded_test, superseded_strip, orphan, changed_history, changed_source, adopted_output };
+const Output = struct {
+    key: Hash,
+    id: Hash,
+
+    fn from(payload: *const Payload) Output {
+        return .{ .key = payload.key, .id = reclaim.fingerprint(payload) };
+    }
+
+    fn reopen(self: Output, app: c.App, o: c.Dir) !Payload {
+        const payload = try Payload.openManaged(app, o, self.key);
+        errdefer payload.close(app.io);
+        if (!c.eq(&reclaim.fingerprint(&payload), &self.id)) return error.SourceChanged;
+        try payload.check(app.io, o);
+        return payload;
+    }
+};
+
+const Pair = struct {
+    output: Output,
+    time: i128,
+
+    fn newer(_: void, a: Pair, b: Pair) bool {
+        return a.time > b.time;
+    }
+};
+
 pub const Candidate = struct {
     key: Hash,
     owner: ?Hash,
@@ -170,7 +231,9 @@ pub const Candidate = struct {
     name: c.Str,
     reason: Reason,
     bytes: u64,
-    inode: std.Io.File.INode,
+    id: Hash,
+    child: ?Output = null,
+    replacement: ?Output = null,
 
     fn older(_: void, a: Candidate, b: Candidate) bool {
         if (a.reason != b.reason) return @backingInt(a.reason) < @backingInt(b.reason);
@@ -201,6 +264,9 @@ pub const Context = struct {
     key: Hash,
     label: c.Str,
     keep: usize,
+    state: *reclaim.State,
+    metrics: *Metrics,
+    explain: bool,
 };
 
 pub const Plan = struct {
@@ -211,10 +277,11 @@ pub const Plan = struct {
         const plain = std.fs.path.isAbsolute(ctx.label);
         const project: ?c.Dir = if (plain) c.Dir.cwd().openDir(app.io, ctx.label, c.open_options) catch null else null;
         defer if (project) |p| p.close(app.io);
-        const adopted = if (project != null) adoptionTime(app, ctx.dir, local, ctx.key, ctx.label) catch null else null;
+        const adopted = if (project != null) adoptionTime(app, ctx.dir, local, ctx.key, ctx.label) catch 0 else null;
         var graph: Graph = .{};
         try graph.read(app, project, snap, locks);
         var times: std.StringHashMapUnmanaged(std.ArrayList(i128)) = .empty;
+        var pairs: std.StringHashMapUnmanaged(std.ArrayList(Pair)) = .empty;
         var list: std.ArrayList(Candidate) = .empty;
         var iter = o.iterate();
         candidate: while (try iter.next(app.io)) |entry| {
@@ -222,11 +289,16 @@ pub const Plan = struct {
             const hash = entry.name[0..32].*;
             if (snap.outputs.contains(hash) or graph.veto.contains(hash) or proofs.protected.contains(hash)) continue;
             const owner = graph.owners.get(hash);
-            const run = graph.runs.get(hash);
+            const consumer = graph.runs.get(hash);
+            const run = if (consumer) |link| link.input else null;
             const proof = proofs.replaced.get(hash);
-            if (owner == null and run == null and proof == null and adopted == null) continue;
+            if (owner == null and run == null and proof == null and project == null) continue;
             const payload = Payload.openManaged(app, o, hash) catch |err| switch (err) {
-                error.WouldBlock, error.UnknownOutput, error.FileNotFound => continue,
+                error.WouldBlock => {
+                    ctx.metrics.locked_outputs += 1;
+                    continue;
+                },
+                error.UnknownOutput, error.FileNotFound => continue,
                 else => return err,
             };
             defer payload.close(app.io);
@@ -236,23 +308,49 @@ pub const Plan = struct {
                 const slot = try times.getOrPut(a, product.name);
                 if (!slot.found_existing) slot.value_ptr.* = .empty;
                 try slot.value_ptr.append(a, product.time);
+                if (payload.len == 2) {
+                    const pair = try pairs.getOrPut(a, product.name);
+                    if (!pair.found_existing) pair.value_ptr.* = .empty;
+                    try pair.value_ptr.append(a, .{ .time = product.time, .output = .from(&payload) });
+                }
             }
             if (traces.seen.contains(hash)) continue;
-            if (run) |consumer| {
-                const out = snap.outputs.get(consumer).?;
-                if (!c.eq(product.name, "test") or snap.outputs.contains(out) or graph.owners.contains(consumer)) continue;
-                // Zig can use either the input or the discovered key as an
-                // output. Both must be leaves before invalidating this run.
-                for ([_]Hash{ consumer, out }) |key| {
+            var child: ?Output = null;
+            var bytes = payload.bytes;
+            if (consumer) |link| {
+                const input = link.input;
+                const out = snap.outputs.get(input).?;
+                if (!link.matches(&payload) or snap.outputs.contains(out) or graph.owners.contains(input) or
+                    proofs.has_previous.contains(input) or !emptyLeaf(app, o, input)) continue;
+                for ([_]Hash{ input, out }) |key| {
                     if (graph.veto.contains(key) or graph.runs.contains(key) or proofs.protected.contains(key) or
-                        traces.seen.contains(key) or !emptyLeaf(app, o, key)) continue :candidate;
+                        proofs.replaced.contains(key) or traces.seen.contains(key)) continue :candidate;
+                }
+                if (isTest(link.name)) {
+                    if (!emptyLeaf(app, o, out)) continue;
+                } else {
+                    const replacement = proof orelse continue;
+                    if (!link.single or replacement.shared or replacement.generation <= ctx.keep or owner != null or
+                        !proofs.current.contains(input) or !plain) continue;
+                    const result = Payload.openManaged(app, o, out) catch |err| switch (err) {
+                        error.WouldBlock => {
+                            ctx.metrics.locked_outputs += 1;
+                            continue;
+                        },
+                        error.UnknownOutput, error.FileNotFound => continue,
+                        else => return err,
+                    };
+                    defer result.close(app.io);
+                    if (!try strip.matches(app.io, &payload, &result)) continue;
+                    child = .from(&result);
+                    bytes += result.bytes;
                 }
             }
             const reason: Reason = if (proof) |replacement| blk: {
                 if (owner != null or replacement.shared) continue;
                 if (replacement.generation > ctx.keep) {
                     if (run == null) continue; // handled by the ordinary pass
-                    break :blk .superseded_test;
+                    break :blk if (child != null) .superseded_strip else .superseded_test;
                 }
                 if (!graph.stale.contains(replacement.input)) continue;
                 break :blk .changed_history;
@@ -262,20 +360,65 @@ pub const Plan = struct {
                 if (!graph.stale.contains(input) or proofs.has_previous.contains(input)) continue;
                 break :blk .changed_source;
             } else blk: {
-                if (payload.len != 2 or product.time >= (adopted orelse continue)) continue;
-                break :blk .adopted_output;
+                if (payload.len != 2 or project == null) continue;
+                if (adopted) |time| {
+                    if (product.time >= time) continue;
+                    break :blk .adopted_output;
+                }
+                if (run != null or snap.live.contains(hash)) continue;
+                break :blk .orphan;
             };
-            try list.append(a, .{ .key = hash, .owner = owner, .run = run, .time = product.time, .name = product.name, .reason = reason, .bytes = payload.bytes, .inode = payload.stat.inode });
+            try list.append(a, .{
+                .key = hash,
+                .owner = owner,
+                .run = run,
+                .time = product.time,
+                .name = product.name,
+                .reason = reason,
+                .bytes = bytes,
+                .id = reclaim.fingerprint(&payload),
+                .child = child,
+            });
         }
         // Even after a source edit keep the newest builds of each product.
         var groups = times.valueIterator();
         while (groups.next()) |group| std.mem.sort(i128, group.items, {}, std.sort.desc(i128));
+        var compiled = pairs.valueIterator();
+        while (compiled.next()) |group| std.mem.sort(Pair, group.items, {}, Pair.newer);
         var n: usize = 0;
-        for (list.items) |item| {
-            if (item.reason != .superseded_test) {
-                const recent = times.get(item.name) orelse continue;
-                const required = if (item.reason == .adopted_output) 1 else ctx.keep;
-                if (recent.items.len < required or recent.items[required - 1] <= item.time) continue;
+        for (list.items) |candidate| {
+            var item = candidate;
+            switch (item.reason) {
+                .superseded_test => {},
+                .superseded_strip => {
+                    // Verify the actual replacement for this compiler task,
+                    // even when several tasks emit a binary with the same name.
+                    const input = proofs.replaced.get(item.key).?.input;
+                    const current = snap.outputs.get(input).?;
+                    const recent = pairs.get(item.name) orelse continue;
+                    for (recent.items) |pair| {
+                        if (c.eq(&current, &pair.output.key)) {
+                            item.replacement = pair.output;
+                            break;
+                        }
+                    } else continue;
+                },
+                .orphan => {
+                    const recent = pairs.get(item.name) orelse continue;
+                    if (recent.items.len < ctx.keep or recent.items[ctx.keep - 1].time <= item.time) continue;
+                    item.replacement = recent.items[0].output;
+                },
+                else => {
+                    const recent = times.get(item.name) orelse continue;
+                    const required = if (item.reason == .adopted_output) 1 else ctx.keep;
+                    if (recent.items.len < required or recent.items[required - 1] <= item.time) continue;
+                },
+            }
+            if (item.reason == .orphan and !try ctx.state.observe(app, item.key, item.id)) {
+                ctx.metrics.pending_orphans += 1;
+                ctx.metrics.pending_bytes += item.bytes;
+                if (ctx.explain) try app.print("  Keep {s}  unreferenced pair {s}, needs confirmation after 24h ({d:.1} MiB)\n", .{ &item.key, item.name, c.sizeMiB(item.bytes) });
+                continue;
             }
             list.items[n] = item;
             n += 1;
@@ -284,20 +427,22 @@ pub const Plan = struct {
         return .{ .items = list.items[0..n] };
     }
 
-    pub fn process(self: Plan, app: c.App, local: c.Dir, o: c.Dir, locks: *const manifest.Locks, i: usize) !u64 {
+    pub fn process(self: Plan, app: c.App, local: c.Dir, o: c.Dir, locks: *const manifest.Locks, state: *reclaim.State, i: usize) !u64 {
         const item = self.items[i];
         const io = app.io;
-        const payload = try Payload.openManaged(app, o, item.key);
+        const target = Output{ .key = item.key, .id = item.id };
+        const payload = try target.reopen(app, o);
         defer payload.close(io);
-        const product = Product.identify(&payload) orelse return error.SourceChanged;
-        if (payload.bytes != item.bytes or payload.stat.inode != item.inode or
-            product.time != item.time or !c.eq(product.name, item.name)) return error.SourceChanged;
+        const child = if (item.child) |link| try link.reopen(app, o) else null;
+        defer if (child) |*result| result.close(io);
+        // Hold the newer compiler output through the entire deletion.
+        const replacement = if (item.replacement) |link| try link.reopen(app, o) else null;
+        defer if (replacement) |*current| current.close(io);
         const opt = c.Dir.StatFileOptions{ .follow_symlinks = false };
         const h = try local.openDir(io, "h", c.open_options);
         defer h.close(io);
         if (!c.sameStat(locks.h_stat.?, try h.stat(io)) or
             (try local.statFile(io, "o", opt)).inode != (try o.stat(io)).inode) return error.SourceChanged;
-        try payload.check(io, o);
         var bytes = item.bytes;
         for ([_]?Hash{ item.run, item.owner }) |maybe| {
             const input = maybe orelse continue;
@@ -313,8 +458,11 @@ pub const Plan = struct {
                 const file = locks.records.get(input).?.file;
                 try file.setLength(io, 0);
                 try file.sync(io);
+                try state.invalidated(app, input, try file.stat(io));
             }
+            if (child) |*result| try result.remove(io, o);
             try payload.remove(io, o);
+            if (state.observed.remove(item.key)) state.dirty = true;
         }
         return bytes;
     }

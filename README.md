@@ -252,6 +252,8 @@ The default `ZCACHE_AUTO_GC=auto` runs only after successful managed builds. Pro
 
 Starting in 0.15.0, `$ZCACHE_HOME/v1/.last-gc` stores the last 16 completed automatic sweeps as JSON Lines, oldest first. The default path is `~/.cache/zig/projects/v1/.last-gc`. Each line contains a Unix timestamp in seconds, logical byte counts, the budget and a count of busy projects excluded from the inventory. No project paths or build arguments are recorded. Manual GC and budget checks that skip the sweep leave this file unchanged. An older empty stamp still reports the time of the last sweep.
 
+As of 0.16.0, `zig-cache stats` shows elapsed time and bytes reclaimed by category for the latest automatic sweep. The `metrics` object also includes the count and size of outputs awaiting confirmation, the number of empty manifests pruned and counts of lock conflicts, invalid metadata, unsupported projects and projects that changed during the scan. Use `tail -n 1 ~/.cache/zig/projects/v1/.last-gc` to see the latest record at the default location.
+
 ```sh
 export ZCACHE_MAX_MIB=2048           # 2 GiB shared soft budget
 export ZCACHE_MIN_FREE_MIB=4096      # optionally target 4 GiB of free space
@@ -266,7 +268,7 @@ ZCACHE_AUTO_GC=off zig-cache build     # build and record history only
 - The wrapper sets [Zig's local cache directory](https://ziglang.org/documentation/master/build.html) for the child process. It handles `build`, `test`, `run`, `build-exe`, `build-lib`, `build-obj`, and `test-obj`. Explicit `--cache-dir` or `ZIG_LOCAL_CACHE_DIR` bypass management. Arguments after `--` are passed to the program.
 - After a successful build, the last builder to obtain an exclusive lock reads the binary manifests in `h/` using `std.Build.Cache`. It records each input hash and its observed output in `local/.zig-cache-history-v1` with a checksum and atomic replacement. A cache hit does not create a new generation. The tool never calls `zig cache-cat` during collection.
 - Ordinary pruning in `o/` protects the current output of each input hash by default. An older output becomes eligible only after the tool observes a replacement on disk. It preserves live references, generated inputs and unknown objects. Only flat directories containing ordinary files qualify. Set `ZCACHE_KEEP_GENERATIONS=2` to protect an extra generation during ordinary pruning.
-- Binary decoding requires the exact Zig version used to build the wrapper. Object pruning stops for the project if a recorded manifest is missing, a lock cannot be acquired, a nonempty manifest is malformed, all manifests are empty, or history is inconsistent. On upgrade from 0.1.0, history starts at the first successful snapshot. The pressure pass below describes the narrow exception for adopted files.
+- Binary decoding requires the exact Zig version used to build the wrapper. Object pruning stops for the project if a recorded manifest is missing, a lock cannot be acquired, a nonempty manifest is malformed, all manifests are empty, or history is inconsistent. On upgrade from 0.1.0, history starts at the first successful snapshot. The pressure pass below describes the exceptions for outputs without history.
 - **Exceeding `ZCACHE_MAX_MIB` alone never deletes an entire project.** Superseded outputs normally have a 24-hour grace period from observed replacement. When over budget or below the disk reserve, GC can reclaim them even in recently used projects. Reaching both targets ends early reclamation.
 - A managed cache idle for seven days expires as a whole, regardless of compiler version. A small identity file stays behind for reuse. A separate, optional [disk reserve](#reserve-free-disk-space) can trigger earlier eviction.
 - Builds share a project lock. Collection skips busy projects and checks last use again under an exclusive lock. Sizes are logical file bytes. Busy caches, recently used projects, and live objects can leave the total above the **soft limit**. Reported bytes may differ from disk blocks freed.
@@ -277,19 +279,23 @@ ZCACHE_AUTO_GC=off zig-cache build     # build and record history only
 
 Starting with 0.13.0, if ordinary collection leaves the store over budget or below the disk reserve, a second pass can reclaim old compiler outputs in an active checkout. It stops when both targets are met. This also works with a single project. Over budget, `stats` breaks down object bytes by reference, protection, older generation and missing history before reclamation. Use `gc --explain` for individual decisions.
 
-- An obsolete test executable can have one remaining consumer, a test run with no nonempty outputs or downstream users. The executable must be its first input. Additional file inputs may include generated objects and absolute file paths. GC invalidates the run record and preserves these inputs. Multiple consumers or an additional test input block removal.
+- Test executables can be named `test`, `test-*` or `*-test`, such as `test-pkg-core`. An obsolete executable must be the first input of a single run with no nonempty outputs or downstream users. GC invalidates the run record and preserves additional generated files and absolute file inputs. Multiple consumers or an additional test input block removal.
+- In a private checkout, a superseded compiler output beyond the retention count can be collected together with its sole macOS `strip` result. The step must have one input and produce a smaller Mach-O executable with the same name, architecture and UUID, with no downstream users. GC locks both files and the current compiler output together.
+- If compilation succeeds but a later step fails, a build can leave outputs without history. In a private, non-adopted cache, only an executable paired with its matching `*_zcu.o` qualifies for observation. GC requires no manifest or trace references and at least `ZCACHE_KEEP_GENERATIONS` newer verified compiler outputs of the same name. At least 24 hours after the first observation, a later sweep under pressure must confirm the same file identities, references and locks. Changes reset the clock. Previews never create or advance observations.
 - For a private checkout, the collector compares Zig digests of regular `.zig` files up to 8 MiB under `src/`. Changed sources and enough newer builds of the same name can retire obsolete tasks. Previous generations go first. A later pass can invalidate the last manifest. The latest `ZCACHE_KEEP_GENERATIONS` same-name compiler outputs by modification time stay protected.
 - A valid adoption receipt can qualify a pre-adoption executable and its matching `*_zcu.o` without replacement history if a newer known build of the same name exists. Shared worktrees skip source comparisons and the adoption exception.
 
 This pass holds exclusive manifest locks and skips traced outputs, unfinished tasks, busy files and unknown layouts. It truncates and syncs affected manifests in place before removing verified files. Zig can rebuild an evicted version on demand. Interruption can leave a partial sweep. The budget remains a soft target.
 
-### When a build leaves an empty manifest
+### Empty manifests after failed builds and GC
 
 A failed build can leave a zero-byte file in `h/`. Zig 0.17.1 treats it as an unfinished cache miss. A one-byte file containing a single NUL is a valid manifest with no inputs.
 
 When `gc --explain` shows both complete and empty manifests, the collector locks the empty files until the sweep finishes for that project. It protects each unfinished task's own object key and every output in its history, even if a different task has replaced a shared output. Other tasks can record new generations and reclaim proven old outputs as usual. Unrecognized objects stay protected.
 
 For example, a failed ReleaseSmall build can leave one empty manifest while Debug builds continue. The wrapper leaves the empty file untouched. When Zig finishes that task successfully, its manifest can participate in history again. These rules govern individual objects. Seven-day expiry and the optional disk reserve still apply.
+
+As of 0.16.0, GC records manifests it clears and outputs awaiting confirmation in the checksummed `local/.zig-cache-reclaim-v1` index. A later full sweep can retire a marked manifest after at least 24 hours if it is still empty and unchanged. Under lock, GC verifies that references and all related outputs are gone, updates history, then unlinks the manifest. Rewritten files and unmarked empty manifests, including those left by older releases, stay in place.
 
 ### Reading a decision
 

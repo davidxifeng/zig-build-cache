@@ -59,6 +59,7 @@ pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage,
         });
     }
     const proofs = try history.proofs(app, cache, objects, &snapshot);
+    try ctx.state.prepare(app, &snapshot, usage);
     const extra: pressure.Plan = if (locks.pressure)
         try pressure.Plan.collect(app, ctx, cache, objects, &snapshot, locks, &proofs, usage)
     else
@@ -80,7 +81,7 @@ pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage,
                 continue;
             }
         }
-        if (selected.contains(key)) continue;
+        if (selected.contains(key) or ctx.state.observed.contains(key)) continue;
         if (snapshot.live.contains(key)) {
             if (explain) try app.print("  Keep {s}  referenced by a manifest\n", .{&key});
             continue;

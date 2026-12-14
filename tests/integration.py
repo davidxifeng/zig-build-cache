@@ -10,6 +10,7 @@ import shutil
 import struct
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -21,6 +22,16 @@ DAY = 86400
 def age(path, seconds):
     t = time.time() - seconds
     os.utime(path, (t, t))
+
+
+def expire_receipts(local):
+    # Simulate a second sweep after the full grace period. Payload timestamps,
+    # manifest identities and the project idle clock stay untouched.
+    path = local / ".zig-cache-reclaim-v1"
+    checksum, data = path.read_bytes().split(b"\n", 1)
+    assert checksum == hashlib.sha256(data).hexdigest().encode()
+    body = b"".join(row.rsplit(b" ", 1)[0] + b" 1\n" for row in data.splitlines())
+    path.write_bytes(hashlib.sha256(body).hexdigest().encode() + b"\n" + body)
 
 
 class Cli(unittest.TestCase):
@@ -520,7 +531,10 @@ exit "${STATUS:-0}"
         self.assertEqual(row["before_bytes"] - row["after_bytes"], 800000)
         self.assertEqual(row["budget_bytes"], 1024**2)
         self.assertEqual(row["busy_projects"], 0)
+        self.assertEqual(row["metrics"]["generation_bytes"], 800000)
+        self.assertGreaterEqual(row["metrics"]["elapsed_ms"], 0)
         self.assertIn("Removed 0.8 MiB", self.cli("stats"))
+        self.assertIn("generations 0.8", self.cli("stats"))
         self.cli("gc", "--explain")
         self.cli("gc", "--apply")
         self.cli("build", cwd=self.base / "demo", STATUS="23", status=23)
@@ -531,6 +545,13 @@ exit "${STATUS:-0}"
         self.assertEqual(len(rows), 16)
         self.assertTrue(all(r["removed_bytes"] == 0 for r in rows))
         self.assertNotIn("demo", stamp.read_text())
+        # Legacy rows remain readable across the metrics upgrade.
+        legacy = dict(row)
+        del legacy["metrics"]
+        stamp.write_text(json.dumps(legacy) + "\n")
+        self.assertIn("Removed 0.8 MiB", self.cli("stats"))
+        self.register("demo")
+        self.assertEqual(2, len(stamp.read_text().splitlines()))
         stamp.write_bytes(b"invalid\n")
         self.assertNotIn("invalid", self.cli("stats"))
         self.register("demo")
@@ -1556,6 +1577,13 @@ exit "${STATUS:-0}"
         self.assertFalse(binary.exists())
         self.assertEqual((inode, 0), (ref.stat().st_ino, ref.stat().st_size))
         self.assertEqual(3, len(list(local.glob("o/*/test"))))
+        # Zig can reuse and clear the same inode after GC. Its new miss
+        # must never be retired based on an older receipt.
+        expire_receipts(local)
+        age(ref, 3 * DAY)
+        self.cli("gc", "--apply", real=True)
+        self.assertTrue(ref.exists())
+        self.assertNotIn(key, (local / ".zig-cache-reclaim-v1").read_text())
         del small["ZCACHE_KEEP_GENERATIONS"]
         self.assertIn("superseded test executable", self.cli("gc", "--apply", "--explain", real=True, **small))
         self.assertEqual(2, len(list(local.glob("o/*/test"))))
@@ -1574,7 +1602,7 @@ exit "${STATUS:-0}"
         repo.mkdir()
         (repo / "build.zig").write_text("""const std = @import("std");
 pub fn build(b: *std.Build) void {
-    const tests = b.addTest(.{ .root_module = b.createModule(.{
+    const tests = b.addTest(.{ .name = "test-pkg-core", .root_module = b.createModule(.{
         .root_source_file = b.path("main.zig"),
         .target = b.graph.host,
     }) });
@@ -1593,7 +1621,7 @@ pub fn build(b: *std.Build) void {
         source.write_text('test "before" {}\n')
         build()
         local, = self.store.glob("*/local")
-        old, = local.glob("o/*/test")
+        old, = local.glob("o/*/test-pkg-core")
         generated, = local.glob("o/*/fixture.bin")
         source.write_text('test "after" {}\n')
         build()
@@ -1629,10 +1657,217 @@ pub fn build(b: *std.Build) void {
         self.assertEqual(b"", ref.read_bytes())
         self.assertEqual(b"generated", generated.read_bytes())
         self.assertEqual("{}", fixture.read_text())
-        self.assertIn("run test cached", build())
+        self.assertIn("run test test-pkg-core cached", build())
         source.write_text('test "before" {}\n')
         build()
-        self.assertIn("run test cached", build())
+        self.assertIn("run test test-pkg-core cached", build())
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS strip")
+    def test_strip_only_reclaims_verified_superseded_chain_and_its_own_receipt(self):
+        repo = self.base / "strip"
+        repo.mkdir()
+        (repo / "build.zig").write_text("""const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const exe = b.addExecutable(.{ .name = "demo", .root_module = b.createModule(.{
+        .root_source_file = b.path("main.zig"), .target = b.graph.host,
+        .optimize = .ReleaseFast, .strip = true,
+    }) });
+    const strip = b.addSystemCommand(&.{ "xcrun", "strip", "-x", "-o" });
+    const result = strip.addOutputFileArg("demo");
+    strip.addFileArg(exe.getEmittedBin());
+    b.getInstallStep().dependOn(&b.addInstallBinFile(result, "demo").step);
+}
+""")
+
+        def build(version, **env):
+            (repo / "main.zig").write_text(
+                'pub fn main() void { @import("std").debug.print("' + version + '", .{}); }\n')
+            return self.cli("build", "--summary", "all", real=True, cwd=repo, **env)
+
+        build("first", ZCACHE_AUTO_GC="off")
+        local, = self.store.glob("*/local")
+        parent, = local.glob("o/*/demo_zcu.o")
+        old = parent.with_name("demo")
+        stripped, = set(local.glob("o/*/demo")) - {old}
+        self.assertLess(stripped.stat().st_size, old.stat().st_size)
+        build("second", ZCACHE_AUTO_GC="off")
+        current = set(local.glob("o/*/demo")) - {old, stripped}
+        self.assertEqual(len(current), 2)
+        (local / "padding").write_bytes(bytes(1024**2))
+        small = dict(real=True, ZCACHE_MAX_MIB="1")
+        preview = self.cli("gc", "--explain", **small)
+        self.assertIn("superseded strip chain", preview)
+        key = re.search(r"Would invalidate h/(\w{32})", preview)[1]
+        ref = local / "h" / key
+        original = ref.read_bytes()
+        self.assertIn(os.fsencode(old.relative_to(local)), original)
+        self.assertNotIn(old.parent.name, self.cli("gc", ZCACHE_KEEP_GENERATIONS="2", **small))
+        with stripped.open("rb") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            self.cli("gc", "--apply", **small)
+        self.assertTrue(old.exists() and stripped.exists())
+        self.assertEqual(ref.read_bytes(), original)
+        # A downstream user, an additional file or a different Mach-O UUID vetoes both.
+        extra = local / "h" / ("d" * 32)
+        extra.write_bytes(original.replace(old.parent.name.encode(), stripped.parent.name.encode()))
+        self.assertNotIn(old.parent.name, self.cli("gc", **small))
+        extra.write_bytes(b"")  # unmarked compiler miss
+        unknown = stripped.with_name("extra")
+        unknown.touch()
+        self.assertNotIn(old.parent.name, self.cli("gc", **small))
+        unknown.unlink()
+        binary = stripped.read_bytes()
+        start = binary.index(struct.pack("<II", 0x1b, 24)) + 8
+        stripped.write_bytes(binary[:start] + bytes(16) + binary[start + 16:])
+        self.assertNotIn(old.parent.name, self.cli("gc", **small))
+        stripped.write_bytes(binary)
+        result = self.cli("gc", "--apply", "--explain", **small)
+        self.assertIn("superseded strip chain", result)
+        self.assertFalse(old.exists() or stripped.exists() or parent.exists())
+        self.assertTrue(all(f.exists() for f in current))
+        self.assertEqual(ref.read_bytes(), b"")
+        self.cli("gc", "--apply", real=True)
+        self.assertTrue(ref.exists())
+        history = local / ".zig-cache-history-v1"
+        self.assertIn(key, history.read_text())
+        expire_receipts(local)
+        # An old output reappearing vetoes retirement even for a marked miss.
+        stripped.parent.mkdir()
+        self.cli("gc", "--apply", real=True)
+        self.assertTrue(ref.exists())
+        stripped.parent.rmdir()
+        with ref.open("rb") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            self.assertIn("WouldBlock", self.cli("gc", "--apply", real=True))
+        self.assertIn("Would prune 1", self.cli("gc", real=True))
+        self.assertTrue(ref.exists())
+        self.assertIn("Pruned 1", self.cli("gc", "--apply", real=True))
+        self.assertTrue(extra.exists())
+        self.assertFalse(ref.exists())
+        self.assertNotIn(key, history.read_text())
+        self.assertNotIn("Skipped object analysis", self.cli("gc", **small))
+        warm = self.cli("build", "--summary", "all", cwd=repo, real=True)
+        self.assertRegex(warm, r"compile exe demo .*cached")
+        self.assertRegex(warm, r"run xcrun.*cached")
+        build("first", ZCACHE_AUTO_GC="always", ZCACHE_MAX_MIB="1")
+        metrics = json.loads((self.store / ".last-gc").read_text().splitlines()[-1])["metrics"]
+        self.assertGreater(metrics["strip_bytes"], 0)
+        self.assertTrue(extra.exists())
+
+    def test_orphan_needs_two_sweeps_unchanged_pair_and_newer_known_output(self):
+        self.env.update(ZCACHE_AUTO_GC="always", ZCACHE_MAX_MIB="1")
+        local = self.register("orphan")
+        current, = self.add_generations(local, [1])
+        (current / "payload").unlink()
+        (local / "padding").write_bytes(bytes(1024**2))
+
+        def pair(directory, name="demo", seconds=0):
+            directory.mkdir(exist_ok=True)
+            for suffix, kind in (("", 2), ("_zcu.o", 1)):
+                file = directory / (name + suffix)
+                file.write_bytes(b"\x7fELF\x02\x01\x01" + bytes(9) + bytes([kind]) + bytes(64))
+                age(file, seconds)
+
+        def last():
+            return json.loads((self.store / ".last-gc").read_text().splitlines()[-1])["metrics"]
+
+        orphan = local / "o" / ("b" * 32)
+        alien = local / "o" / ("c" * 32)
+        pair(orphan, seconds=DAY * 2)
+        pair(alien, "unrelated", seconds=DAY * 2)
+        pair(current, seconds=DAY * 3)
+        state = local / ".zig-cache-reclaim-v1"
+        self.cli("gc", "--apply")
+        self.assertFalse(state.exists())
+        pair(current)
+        self.cli("gc", "--apply", ZCACHE_KEEP_GENERATIONS="2")
+        self.assertFalse(state.exists())
+        for _ in range(2):
+            self.assertIn("needs confirmation after 24h", self.cli("gc", "--explain"))
+            self.assertFalse(state.exists())
+        self.register("orphan")
+        self.assertEqual(last()["pending_orphans"], 1)
+        self.assertEqual(last()["pending_bytes"], 162)
+        self.assertIn("Awaiting confirmation: 1", self.cli("stats"))
+        self.cli("gc", "--apply")
+        self.assertTrue(orphan.exists())
+        expire_receipts(local)
+        original = state.read_bytes()
+        state.write_bytes(original + b"x")
+        self.assertIn("InvalidReclaimIndex", self.cli("gc", "--apply"))
+        self.assertTrue(orphan.exists())
+        state.write_bytes(original)
+        # A new inode with the same size and mtime has to start again.
+        binary = orphan / "demo"
+        shutil.copy2(binary, orphan / "copy")
+        (orphan / "copy").replace(binary)
+        self.assertIn("needs confirmation", self.cli("gc", "--apply", "--explain"))
+        self.assertTrue(orphan.exists())
+        expire_receipts(local)
+        with binary.open("rb") as file:
+            fcntl.flock(file, fcntl.LOCK_SH)
+            self.register("orphan")
+            self.assertEqual(last()["locked_outputs"], 1)
+            self.assertTrue(binary.exists())
+        self.assertIn("needs confirmation", self.cli("gc", "--apply", "--explain"))
+        expire_receipts(local)
+        usage = local / ".zig-cache-usage-v1"
+        data = f"{int(time.time())} {'a'*32} 162 {orphan.name}\n".encode()
+        usage.write_bytes(hashlib.sha256(data).hexdigest().encode() + b"\n" + data)
+        self.cli("gc", "--apply")
+        self.assertTrue(orphan.exists())
+        usage.unlink()
+        self.assertIn("needs confirmation", self.cli("gc", "--apply", "--explain"))
+        expire_receipts(local)
+        self.assertIn("confirmed unreferenced pair", self.cli("gc", "--explain"))
+        self.assertTrue(orphan.exists())
+        self.register("orphan")
+        self.assertEqual(last()["orphan_bytes"], 162)
+        self.assertFalse(orphan.exists())
+        self.assertTrue(alien.exists() and current.exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires a paired Zig executable")
+    def test_post_compile_failure_orphan_preserves_warm_successful_build(self):
+        repo = self.base / "after-link"
+        repo.mkdir()
+        (repo / "build.zig").write_text("""const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const exe = b.addExecutable(.{ .name = "demo", .root_module = b.createModule(.{
+        .root_source_file = b.path("main.zig"), .target = b.graph.host,
+    }) });
+    b.installArtifact(exe);
+    const check = b.addSystemCommand(&.{ "/bin/test", "!", "-e", "fail" });
+    check.setCwd(b.path("."));
+    check.step.dependOn(&exe.step);
+    b.getInstallStep().dependOn(&check.step);
+}
+""")
+        def build(label, status=0):
+            (repo / "main.zig").write_text(
+                'pub fn main() void { @import("std").debug.print("' + label + '", .{}); }\n')
+            self.cli("build", cwd=repo, status=status, real=True, ZCACHE_AUTO_GC="off")
+
+        build("A")
+        local, = self.store.glob("*/local")
+        first, = local.glob("o/*/demo")
+        history = local / ".zig-cache-history-v1"
+        saved = history.read_bytes()
+        (repo / "fail").touch()
+        build("B", status=1)
+        failed, = set(local.glob("o/*/demo")) - {first}
+        self.assertEqual(saved, history.read_bytes())
+        (repo / "fail").unlink()
+        build("C")
+        current, = set(local.glob("o/*/demo")) - {first, failed}
+        self.assertNotIn(failed.parent.name, history.read_text())
+        opts = dict(real=True, ZCACHE_MAX_MIB="1")
+        self.assertIn("needs confirmation", self.cli("gc", "--apply", "--explain", **opts))
+        self.assertTrue(failed.exists() and current.exists())
+        expire_receipts(local)
+        self.assertIn("confirmed unreferenced pair", self.cli("gc", "--apply", "--explain", **opts))
+        self.assertEqual([current], list(local.glob("o/*/demo")))
+        warm = self.cli("build", "--summary", "all", cwd=repo, **opts)
+        self.assertRegex(warm, r"compile exe demo .*cached")
 
     def test_pressure_requires_stale_source_and_respects_trace_and_extra_files(self):
         repo = self.base / "variants"

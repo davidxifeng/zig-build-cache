@@ -16,9 +16,9 @@ const disk = @import("disk.zig");
 const gc = @import("gc.zig");
 const schedule = @import("schedule.zig");
 const Str = c.Str;
-const version = "0.15.0";
+const version = "0.16.0";
 const help =
-    \\zig-cache 0.15.0  |  Manage local Zig build caches
+    \\zig-cache 0.16.0  |  Manage local Zig build caches
     \\
     \\  zig-cache build [args...]        Build with a managed cache
     \\  zig-cache trace [step] [-D...]   Build and record generated outputs

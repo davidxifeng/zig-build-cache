@@ -10,6 +10,39 @@ const interval = 5 * 60;
 // The stamp's mtime alone controls the schedule. Its contents are a bounded
 // audit trail for people inspecting the store, never evidence for deletion.
 const history_limit = 16;
+const max_log_bytes = 32 * 1024;
+pub const Metrics = struct {
+    elapsed_ms: u64 = 0,
+    generation_bytes: u64 = 0,
+    scratch_bytes: u64 = 0,
+    test_bytes: u64 = 0,
+    strip_bytes: u64 = 0,
+    stale_bytes: u64 = 0,
+    adopted_bytes: u64 = 0,
+    orphan_bytes: u64 = 0,
+    project_bytes: u64 = 0,
+    pruned_manifests: usize = 0,
+    pending_orphans: usize = 0,
+    pending_bytes: u64 = 0,
+    locked_outputs: usize = 0,
+    locked_manifests: usize = 0,
+    invalid_metadata: usize = 0,
+    unsupported_projects: usize = 0,
+    changed_projects: usize = 0,
+
+    pub fn report(self: Metrics, app: c.App) !void {
+        try app.print("  Sweep took {d} ms. Removed (MiB): generations {d:.1}, scratch {d:.1}, tests {d:.1}, strip {d:.1}, stale {d:.1}, adopted {d:.1}, orphans {d:.1}, whole projects {d:.1}.\n", .{
+            self.elapsed_ms,               c.sizeMiB(self.generation_bytes), c.sizeMiB(self.scratch_bytes), c.sizeMiB(self.test_bytes),
+            c.sizeMiB(self.strip_bytes),   c.sizeMiB(self.stale_bytes),      c.sizeMiB(self.adopted_bytes), c.sizeMiB(self.orphan_bytes),
+            c.sizeMiB(self.project_bytes),
+        });
+        try app.print("  Pruned {d} GC-created manifests. Awaiting confirmation: {d} orphans ({d:.1} MiB). Skipped: {d} locked outputs, {d} manifest conflicts, {d} invalid metadata, {d} unsupported, {d} changed projects.\n", .{
+            self.pruned_manifests, self.pending_orphans,  c.sizeMiB(self.pending_bytes), self.locked_outputs,
+            self.locked_manifests, self.invalid_metadata, self.unsupported_projects,     self.changed_projects,
+        });
+    }
+};
+
 pub const Result = struct {
     unix_seconds: i64,
     before_bytes: u64,
@@ -17,14 +50,15 @@ pub const Result = struct {
     after_bytes: u64,
     budget_bytes: u64,
     busy_projects: usize,
+    metrics: ?Metrics = null,
 };
 
 fn history(app: c.App, root: c.Dir) ![]const Result {
     const st = try root.statFile(app.io, sweep_stamp, .{ .follow_symlinks = false });
-    if (st.kind != .file or st.nlink != 1 or st.size == 0 or st.size > 4096) return &.{};
+    if (st.kind != .file or st.nlink != 1 or st.size == 0 or st.size > max_log_bytes) return &.{};
     const file = try root.openFile(app.io, sweep_stamp, .{ .follow_symlinks = false });
     defer file.close(app.io);
-    var buf: [4096]u8 = undefined;
+    var buf: [max_log_bytes]u8 = undefined;
     const bytes = buf[0..@intCast(st.size)];
     if (try file.readPositionalAll(app.io, bytes, 0) != bytes.len) return &.{};
     var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
@@ -113,6 +147,7 @@ pub fn report(app: c.App, root: c.Dir, now: i64) !void {
         try app.print("  Removed {d:.1} MiB ({d:.1} -> {d:.1} MiB). Busy projects skipped: {d}.\n", .{
             c.sizeMiB(last.removed_bytes), c.sizeMiB(last.before_bytes), c.sizeMiB(last.after_bytes), last.busy_projects,
         });
+        if (last.metrics) |metrics| try metrics.report(app);
     }
 }
 

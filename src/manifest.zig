@@ -20,6 +20,7 @@ pub const Locks = struct {
     budget: c.DescriptorBudget = .{},
     additional: usize = 0,
     pressure: bool = false,
+    retiring: bool = false,
     apply: bool = false,
     records: std.AutoHashMapUnmanaged(Hash, Record) = .empty,
     h_stat: ?std.Io.File.Stat = null,
@@ -45,7 +46,7 @@ const Mode = union(enum) {
 
 pub const Snapshot = struct {
     live_tmp: std.AutoHashMapUnmanaged(scratch.Key, void) = .empty,
-    unfinished: std.AutoHashMapUnmanaged(Hash, void) = .empty,
+    unfinished: std.AutoHashMapUnmanaged(Hash, std.Io.File.Stat) = .empty,
     outputs: std.AutoHashMapUnmanaged(Hash, Hash) = .empty,
     live: std.AutoHashMapUnmanaged(Hash, void) = .empty,
 
@@ -124,7 +125,8 @@ pub const Snapshot = struct {
         const h = try cache.openDir(app.io, "h", c.open_options);
         defer h.close(app.io);
         const pressure = mode == .managed and mode.managed.pressure;
-        if (pressure) mode.managed.h_stat = try h.stat(app.io);
+        const hold_all = pressure or (mode == .managed and mode.managed.retiring);
+        if (hold_all) mode.managed.h_stat = try h.stat(app.io);
         var snapshot: Snapshot = .{};
         var iter = h.iterate();
         var buffer: std.ArrayList(u8) = .empty;
@@ -147,7 +149,7 @@ pub const Snapshot = struct {
             if (st.kind != .file or st.nlink != 1 or st.size > 32 * c.mib) return error.InvalidManifest;
             const hold: ?*Locks = switch (mode) {
                 .inspect => null,
-                .managed => |locks| if (pressure or st.size == 0) locks else null,
+                .managed => |locks| if (hold_all or st.size == 0) locks else null,
                 .move => |locks| locks,
             };
             if (hold) |locks| {
@@ -157,7 +159,7 @@ pub const Snapshot = struct {
             // Zig Manifest.checkLocked treats zero bytes as an unfinished
             // miss. A single NUL is a valid, finalized no-input manifest.
             if (st.size == 0) {
-                try snapshot.unfinished.put(app.alloc, entry.name[0..32].*, {});
+                try snapshot.unfinished.put(app.alloc, entry.name[0..32].*, st);
                 continue;
             }
             if (pressure) try mode.managed.records.put(app.alloc, entry.name[0..32].*, .{ .file = file, .stat = st });
@@ -165,7 +167,7 @@ pub const Snapshot = struct {
             if (try file.readPositionalAll(app.io, buffer.items, 0) != st.size) return error.IncompleteManifest;
             try snapshot.parse(app.alloc, entry.name[0..32].*, buffer.items);
         }
-        if (pressure and !c.sameStat(mode.managed.h_stat.?, try h.stat(app.io))) return error.SourceChanged;
+        if (hold_all and !c.sameStat(mode.managed.h_stat.?, try h.stat(app.io))) return error.SourceChanged;
         if (snapshot.outputs.count() == 0) {
             if (snapshot.unfinished.count() != 0) return error.IncompleteManifest;
             return error.NoManifests;

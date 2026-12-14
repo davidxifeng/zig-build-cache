@@ -188,3 +188,33 @@ test "truncation and corrupt history cannot authorize deletion" {
     try std.testing.expectError(error.InvalidHistory, decode(a, "partial"));
     try std.testing.expectError(error.InvalidHistory, decode(a, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\nbad"));
 }
+
+// A GC-invalidated task may be forgotten only after all of its outputs
+// are gone. Commit history first so a crash cannot create MissingManifest.
+pub fn retire(app: c.App, local: c.Dir, o: c.Dir, keys: []Hash, apply: bool) ![]Hash {
+    var tasks = try load(app, local);
+    var changed = false;
+    var count: usize = 0;
+    next: for (keys) |key| {
+        if (!try absent(app, o, key)) continue;
+        if (tasks.get(key)) |versions| {
+            for (versions.items) |v| {
+                if (!try absent(app, o, v.output)) continue :next;
+            }
+            _ = tasks.remove(key);
+            changed = true;
+        }
+        keys[count] = key;
+        count += 1;
+    }
+    if (apply and changed) try save(app, local, &tasks);
+    return keys[0..count];
+}
+
+fn absent(app: c.App, o: c.Dir, key: Hash) !bool {
+    _ = o.statFile(app.io, &key, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return true,
+        else => return err,
+    };
+    return false;
+}
