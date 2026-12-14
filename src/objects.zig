@@ -58,14 +58,19 @@ pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage,
             snapshot.outputs.count(), snapshot.unfinished.count(),
         });
     }
-    const proofs = try history.proofs(app, cache, objects, &snapshot);
+    const proofs = try history.proofs(app, cache, objects, &snapshot, usage, locks.apply);
+    ctx.metrics.repaired_tasks += proofs.repaired;
+    if (explain and proofs.repaired > 0) try app.print("  {s} history for {d} vanished task{s}\n", .{ if (locks.apply) "Repaired" else "Would repair", proofs.repaired, if (proofs.repaired == 1) "" else "s" });
     try ctx.state.prepare(app, &snapshot, usage);
     const extra: pressure.Plan = if (locks.pressure)
         try pressure.Plan.collect(app, ctx, cache, objects, &snapshot, locks, &proofs, usage)
     else
         .{};
     var selected: std.AutoHashMapUnmanaged(Hash, void) = .empty;
-    for (extra.items) |item| try selected.put(app.alloc, item.key, {});
+    for (extra.items) |item| {
+        try selected.put(app.alloc, item.key, {});
+        if (item.child) |child| try selected.put(app.alloc, child.key, {});
+    }
     var result: std.ArrayList(Object) = .empty;
     var iter = objects.iterate();
     while (try iter.next(app.io)) |entry| {
@@ -119,8 +124,9 @@ pub fn report(app: c.App, cache: c.Dir, now: i64, keep: usize) !void {
     const o = try cache.openDir(app.io, "o", c.open_options);
     defer o.close(app.io);
     const snapshot = try manifest.Snapshot.forStats(app, cache);
-    const proofs = try history.proofs(app, cache, o, &snapshot);
     const traces = try @import("usage.zig").load(app, cache, now);
+    const proofs = try history.proofs(app, cache, o, &snapshot, &traces, false);
+    if (proofs.repaired > 0) try app.print("  History: {d} vanished task{s} can be repaired on the next sweep.\n", .{ proofs.repaired, if (proofs.repaired == 1) "" else "s" });
     var referenced: u64 = 0;
     var unknown: u64 = 0;
     var retained: u64 = 0;

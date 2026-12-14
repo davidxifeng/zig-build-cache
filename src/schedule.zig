@@ -17,6 +17,7 @@ pub const Metrics = struct {
     scratch_bytes: u64 = 0,
     test_bytes: u64 = 0,
     strip_bytes: u64 = 0,
+    dylib_bytes: u64 = 0,
     stale_bytes: u64 = 0,
     adopted_bytes: u64 = 0,
     orphan_bytes: u64 = 0,
@@ -29,17 +30,31 @@ pub const Metrics = struct {
     invalid_metadata: usize = 0,
     unsupported_projects: usize = 0,
     changed_projects: usize = 0,
+    repaired_tasks: usize = 0,
+    expired_temp_projects: usize = 0,
+    missing_manifests: usize = 0,
+    history_out_of_date: usize = 0,
+    no_objects: usize = 0,
+    no_manifests: usize = 0,
+    incomplete_manifests: usize = 0,
+    invalid_history: usize = 0,
+    invalid_usage: usize = 0,
+    invalid_reclaim_index: usize = 0,
 
     pub fn report(self: Metrics, app: c.App) !void {
-        try app.print("  Sweep took {d} ms. Removed (MiB): generations {d:.1}, scratch {d:.1}, tests {d:.1}, strip {d:.1}, stale {d:.1}, adopted {d:.1}, orphans {d:.1}, whole projects {d:.1}.\n", .{
-            self.elapsed_ms,               c.sizeMiB(self.generation_bytes), c.sizeMiB(self.scratch_bytes), c.sizeMiB(self.test_bytes),
-            c.sizeMiB(self.strip_bytes),   c.sizeMiB(self.stale_bytes),      c.sizeMiB(self.adopted_bytes), c.sizeMiB(self.orphan_bytes),
-            c.sizeMiB(self.project_bytes),
+        try app.print("  Sweep took {d} ms. Removed (MiB): generations {d:.1}, scratch {d:.1}, tests {d:.1}, strip {d:.1}, dylibs {d:.1}, stale {d:.1}, adopted {d:.1}, orphans {d:.1}, whole projects {d:.1}.\n", .{
+            self.elapsed_ms,              c.sizeMiB(self.generation_bytes), c.sizeMiB(self.scratch_bytes), c.sizeMiB(self.test_bytes),
+            c.sizeMiB(self.strip_bytes),  c.sizeMiB(self.dylib_bytes),      c.sizeMiB(self.stale_bytes),   c.sizeMiB(self.adopted_bytes),
+            c.sizeMiB(self.orphan_bytes), c.sizeMiB(self.project_bytes),
         });
         try app.print("  Pruned {d} GC-created manifests. Awaiting confirmation: {d} orphans ({d:.1} MiB). Skipped: {d} locked outputs, {d} manifest conflicts, {d} invalid metadata, {d} unsupported, {d} changed projects.\n", .{
             self.pruned_manifests, self.pending_orphans,  c.sizeMiB(self.pending_bytes), self.locked_outputs,
             self.locked_manifests, self.invalid_metadata, self.unsupported_projects,     self.changed_projects,
         });
+        if (self.repaired_tasks > 0 or self.expired_temp_projects > 0 or self.no_objects > 0 or self.no_manifests > 0 or self.incomplete_manifests > 0)
+            try app.print("  Repaired {d} vanished tasks. Expired {d} temporary projects. No object directory: {d}. No manifests: {d}. Incomplete manifests: {d}.\n", .{ self.repaired_tasks, self.expired_temp_projects, self.no_objects, self.no_manifests, self.incomplete_manifests });
+        if (self.invalid_metadata > 0)
+            try app.print("  Metadata errors: missing manifests {d}, history out of date {d}, invalid history {d}, invalid usage {d}, invalid reclaim index {d}.\n", .{ self.missing_manifests, self.history_out_of_date, self.invalid_history, self.invalid_usage, self.invalid_reclaim_index });
     }
 };
 

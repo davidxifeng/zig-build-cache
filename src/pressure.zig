@@ -6,7 +6,7 @@ const manifest = @import("manifest.zig");
 const history = @import("history.zig");
 const store = @import("store.zig");
 const reclaim = @import("reclaim.zig");
-const strip = @import("strip.zig");
+const macho = @import("macho.zig");
 const Metrics = @import("schedule.zig").Metrics;
 const index = @import("index.zig");
 const Usage = @import("usage.zig").Usage;
@@ -196,7 +196,7 @@ fn emptyLeaf(app: c.App, o: c.Dir, output: Hash) bool {
     return (it.next(app.io) catch return false) == null;
 }
 
-const Reason = enum { superseded_test, superseded_strip, orphan, changed_history, changed_source, adopted_output };
+const Reason = enum { superseded_test, superseded_strip, changed_strip, changed_dylib, orphan, changed_history, changed_source, adopted_output };
 const Output = struct {
     key: Hash,
     id: Hash,
@@ -216,6 +216,7 @@ const Output = struct {
 
 const Pair = struct {
     output: Output,
+    child: ?Output = null,
     time: i128,
 
     fn newer(_: void, a: Pair, b: Pair) bool {
@@ -233,7 +234,9 @@ pub const Candidate = struct {
     bytes: u64,
     id: Hash,
     child: ?Output = null,
+    family: ?Hash = null,
     replacement: ?Output = null,
+    replacement_child: ?Output = null,
 
     fn older(_: void, a: Candidate, b: Candidate) bool {
         if (a.reason != b.reason) return @backingInt(a.reason) < @backingInt(b.reason);
@@ -245,17 +248,23 @@ pub const Candidate = struct {
 const Product = struct {
     name: c.Str,
     time: i128,
+    library: bool = false,
 
     fn identify(payload: *const Payload) ?Product {
+        var library = false;
         var name: ?c.Str = null;
         var latest: i128 = 0;
         for (payload.parts[0..payload.len]) |part| {
             latest = @max(latest, part.stat.mtime.nanoseconds);
+            if (part.kind == .dylib) {
+                library = true;
+                name = part.name;
+            }
             if (part.kind == .executable) name = part.name;
             if (payload.len == 1 and part.kind == .object)
                 name = std.mem.cutSuffix(u8, part.name, "_zcu.o");
         }
-        return .{ .name = name orelse return null, .time = latest };
+        return .{ .name = name orelse return null, .time = latest, .library = library };
     }
 };
 
@@ -282,6 +291,7 @@ pub const Plan = struct {
         try graph.read(app, project, snap, locks);
         var times: std.StringHashMapUnmanaged(std.ArrayList(i128)) = .empty;
         var pairs: std.StringHashMapUnmanaged(std.ArrayList(Pair)) = .empty;
+        var families: std.AutoHashMapUnmanaged(Hash, std.ArrayList(Pair)) = .empty;
         var list: std.ArrayList(Candidate) = .empty;
         var iter = o.iterate();
         candidate: while (try iter.next(app.io)) |entry| {
@@ -303,7 +313,12 @@ pub const Plan = struct {
             };
             defer payload.close(app.io);
             const product = Product.identify(&payload) orelse continue;
-            if (owner) |input| {
+            var family: ?Hash = null;
+            if (product.library) {
+                const input = owner orelse continue;
+                if (project == null or consumer != null or proof != null or !proofs.current.contains(input)) continue;
+                family = try macho.dylib(app, &payload) orelse continue;
+            } else if (owner) |input| {
                 if (!proofs.current.contains(input)) continue;
                 const slot = try times.getOrPut(a, product.name);
                 if (!slot.found_existing) slot.value_ptr.* = .empty;
@@ -329,9 +344,10 @@ pub const Plan = struct {
                 if (isTest(link.name)) {
                     if (!emptyLeaf(app, o, out)) continue;
                 } else {
-                    const replacement = proof orelse continue;
-                    if (!link.single or replacement.shared or replacement.generation <= ctx.keep or owner != null or
-                        !proofs.current.contains(input) or !plain) continue;
+                    if (!link.single or !proofs.current.contains(input) or !plain) continue;
+                    if (proof) |replacement| {
+                        if (replacement.shared or replacement.generation <= ctx.keep or owner != null) continue;
+                    } else if (owner == null or project == null) continue;
                     const result = Payload.openManaged(app, o, out) catch |err| switch (err) {
                         error.WouldBlock => {
                             ctx.metrics.locked_outputs += 1;
@@ -341,9 +357,21 @@ pub const Plan = struct {
                         else => return err,
                     };
                     defer result.close(app.io);
-                    if (!try strip.matches(app.io, &payload, &result)) continue;
+                    family = try macho.stripped(app, &payload, &result) orelse continue;
                     child = .from(&result);
                     bytes += result.bytes;
+                }
+            }
+            // Distinct input hashes can describe builds of the same product
+            // when generated dependencies change. Keep a complete, verified
+            // chain as a witness, never a bare matching basename.
+            if (family) |id| {
+                if (owner) |input| {
+                    if (graph.veto.contains(input) or graph.runs.contains(input) or graph.owners.contains(input) or
+                        traces.seen.contains(input) or proofs.protected.contains(input) or !emptyLeaf(app, o, input)) continue;
+                    const group = try families.getOrPut(a, id);
+                    if (!group.found_existing) group.value_ptr.* = .empty;
+                    try group.value_ptr.append(a, .{ .output = .from(&payload), .time = product.time, .child = child });
                 }
             }
             const reason: Reason = if (proof) |replacement| blk: {
@@ -358,6 +386,8 @@ pub const Plan = struct {
                 // Retire older versions first. A zeroed owner is treated as
                 // unfinished next time and would pin any remaining versions.
                 if (!graph.stale.contains(input) or proofs.has_previous.contains(input)) continue;
+                if (child != null) break :blk .changed_strip;
+                if (product.library) break :blk .changed_dylib;
                 break :blk .changed_source;
             } else blk: {
                 if (payload.len != 2 or project == null) continue;
@@ -378,6 +408,7 @@ pub const Plan = struct {
                 .bytes = bytes,
                 .id = reclaim.fingerprint(&payload),
                 .child = child,
+                .family = family,
             });
         }
         // Even after a source edit keep the newest builds of each product.
@@ -385,11 +416,19 @@ pub const Plan = struct {
         while (groups.next()) |group| std.mem.sort(i128, group.items, {}, std.sort.desc(i128));
         var compiled = pairs.valueIterator();
         while (compiled.next()) |group| std.mem.sort(Pair, group.items, {}, Pair.newer);
+        var linked = families.valueIterator();
+        while (linked.next()) |group| std.mem.sort(Pair, group.items, {}, Pair.newer);
         var n: usize = 0;
         for (list.items) |candidate| {
             var item = candidate;
             switch (item.reason) {
                 .superseded_test => {},
+                .changed_strip, .changed_dylib => {
+                    const recent = families.get(item.family.?).?.items;
+                    if (recent.len < ctx.keep or recent[ctx.keep - 1].time <= item.time) continue;
+                    item.replacement = recent[0].output;
+                    item.replacement_child = recent[0].child;
+                },
                 .superseded_strip => {
                     // Verify the actual replacement for this compiler task,
                     // even when several tasks emit a binary with the same name.
@@ -417,7 +456,7 @@ pub const Plan = struct {
             if (item.reason == .orphan and !try ctx.state.observe(app, item.key, item.id)) {
                 ctx.metrics.pending_orphans += 1;
                 ctx.metrics.pending_bytes += item.bytes;
-                if (ctx.explain) try app.print("  Keep {s}  unreferenced pair {s}, needs confirmation after 24h ({d:.1} MiB)\n", .{ &item.key, item.name, c.sizeMiB(item.bytes) });
+                if (ctx.explain) try app.print("  Keep {s}  unreferenced pair {s}, needs confirmation after 2h ({d:.1} MiB)\n", .{ &item.key, item.name, c.sizeMiB(item.bytes) });
                 continue;
             }
             list.items[n] = item;
@@ -438,6 +477,8 @@ pub const Plan = struct {
         // Hold the newer compiler output through the entire deletion.
         const replacement = if (item.replacement) |link| try link.reopen(app, o) else null;
         defer if (replacement) |*current| current.close(io);
+        const replacement_child = if (item.replacement_child) |link| try link.reopen(app, o) else null;
+        defer if (replacement_child) |*current| current.close(io);
         const opt = c.Dir.StatFileOptions{ .follow_symlinks = false };
         const h = try local.openDir(io, "h", c.open_options);
         defer h.close(io);

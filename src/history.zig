@@ -1,10 +1,11 @@
 //! A successful, quiescent build can advance an input's output history.
-//! GC only reads the resulting evidence. Observing an orphan is insufficient.
+//! GC can retire dead tasks but never promote an unobserved replacement.
 const std = @import("std");
 const c = @import("common.zig");
 const store = @import("store.zig");
 const manifest = @import("manifest.zig");
 const Hash = manifest.Hash;
+const Usage = @import("usage.zig").Usage;
 const Allocator = std.mem.Allocator;
 pub const filename = ".zig-cache-history-v1";
 const index = @import("index.zig");
@@ -24,6 +25,7 @@ pub const Proof = struct {
     shared: bool = false,
 };
 pub const Proofs = struct {
+    repaired: usize = 0,
     current: std.AutoHashMapUnmanaged(Hash, void) = .empty,
     has_previous: std.AutoHashMapUnmanaged(Hash, void) = .empty,
     replaced: std.AutoHashMapUnmanaged(Hash, Proof) = .empty,
@@ -130,9 +132,18 @@ pub fn record(app: c.App, lease: c.Dir) !void {
     if (changed) try save(app, local, &tasks);
 }
 
-pub fn proofs(app: c.App, local: c.Dir, o: c.Dir, snapshot: *const manifest.Snapshot) !Proofs {
+// A partial cache reset can remove h/ and o/ while leaving our history.
+// Only forget completely vanished tasks. A missing manifest with even one
+// possible survivor is still an error and blocks the entire object pass.
+fn gone(app: c.App, o: c.Dir, key: Hash, snapshot: *const manifest.Snapshot, traces: *const Usage, result: *const Proofs) !bool {
+    return !snapshot.live.contains(key) and !result.protected.contains(key) and
+        !traces.seen.contains(key) and try absent(app, o, key);
+}
+
+pub fn proofs(app: c.App, local: c.Dir, o: c.Dir, snapshot: *const manifest.Snapshot, traces: *const Usage, apply: bool) !Proofs {
     var tasks = try load(app, local);
     var result: Proofs = .{};
+    var missing: std.ArrayList(Hash) = .empty;
     // Some steps use the input key directly. An unfinished task may also
     // share any historical output with a task that has a valid replacement.
     // Keep these vetoes separate from proofs so iteration order is irrelevant.
@@ -148,7 +159,10 @@ pub fn proofs(app: c.App, local: c.Dir, o: c.Dir, snapshot: *const manifest.Snap
         const input = task.key_ptr.*;
         const versions = task.value_ptr.items;
         if (snapshot.unfinished.contains(input)) continue;
-        const current = snapshot.outputs.get(input) orelse return error.MissingManifest;
+        const current = snapshot.outputs.get(input) orelse {
+            try missing.append(app.alloc, input);
+            continue;
+        };
         if (!c.eq(&versions[0].output, &current) or !try exists(app, o, current)) return error.HistoryOutOfDate;
         try result.current.put(app.alloc, input, {});
         for (versions[1..], 2..) |v, rank| {
@@ -166,6 +180,21 @@ pub fn proofs(app: c.App, local: c.Dir, o: c.Dir, snapshot: *const manifest.Snap
                 proof.value_ptr.replaced = @max(proof.value_ptr.replaced, v.replaced);
             }
         }
+    }
+    if (missing.items.len != 0) {
+        const h = try local.openDir(app.io, "h", c.open_options);
+        defer h.close(app.io);
+        for (missing.items) |key| {
+            if (!try absent(app, h, key) or !try gone(app, o, key, snapshot, traces, &result)) return error.MissingManifest;
+            for (tasks.get(key).?.items) |v| {
+                if (!try gone(app, o, v.output, snapshot, traces, &result)) return error.MissingManifest;
+            }
+            _ = tasks.remove(key);
+        }
+        // The caller holds the exclusive project lock. Commit only after
+        // validating all tasks and never write during stats or a preview.
+        if (apply) try save(app, local, &tasks);
+        result.repaired = missing.items.len;
     }
     return result;
 }

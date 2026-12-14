@@ -7,7 +7,7 @@ const scratch = @import("scratch.zig");
 const File = std.Io.File;
 const Dir = c.Dir;
 
-const Kind = enum { object, archive, executable, wasm };
+const Kind = enum { object, archive, executable, dylib, wasm };
 
 fn identify(name: c.Str, buf: *const [68]u8) ?Kind {
     const wasm = c.eq(buf[0..8], "\x00asm\x01\x00\x00\x00");
@@ -16,8 +16,11 @@ fn identify(name: c.Str, buf: *const [68]u8) ?Kind {
     if (std.mem.endsWith(u8, name, ".a") and name.len > 2)
         return if (c.eq(buf[0..8], "!<arch>\n") and c.eq(buf[66..68], "\x60\n")) .archive else null;
     if (wasm and std.mem.endsWith(u8, name, ".wasm")) return .wasm;
-    if (c.eq(buf[0..4], "\xcf\xfa\xed\xfe") and std.mem.readInt(u32, buf[12..16], .little) == 2)
-        return .executable;
+    if (c.eq(buf[0..4], "\xcf\xfa\xed\xfe")) {
+        const kind = std.mem.readInt(u32, buf[12..16], .little);
+        if (kind == 2) return .executable;
+        if (kind == 6 and std.mem.endsWith(u8, name, ".dylib")) return .dylib;
+    }
     if (c.eq(buf[0..4], "\x7fELF") and (buf[4] == 1 or buf[4] == 2) and buf[6] == 1) {
         const typ = switch (buf[5]) {
             1 => std.mem.readInt(u16, buf[16..18], .little),
@@ -43,6 +46,10 @@ const Part = struct {
             .object => return false,
             .executable => return c.eq(output.name, stem),
             .wasm => return c.eq(std.mem.cutSuffix(u8, output.name, ".wasm") orelse return false, stem),
+            .dylib => {
+                const lib = std.mem.cutSuffix(u8, output.name, ".dylib") orelse return false;
+                return c.eq(std.mem.cutPrefix(u8, lib, "lib") orelse return false, stem);
+            },
             .archive => {
                 const lib = std.mem.cutSuffix(u8, output.name, ".a") orelse return false;
                 return c.eq(lib, stem) or c.eq(std.mem.cutPrefix(u8, lib, "lib") orelse return false, stem);
@@ -91,6 +98,7 @@ pub const Payload = struct {
             var buf: [68]u8 = undefined;
             if (try file.readPositionalAll(io, &buf, 0) != buf.len) return error.UnknownOutput;
             const kind = identify(entry.name, &buf) orelse return error.UnknownOutput;
+            if (kind == .dylib and !managed) return error.UnknownOutput;
             self.parts[self.len] = .{ .name = try app.alloc.dupe(u8, entry.name), .kind = kind, .stat = st, .file = file };
             self.len += 1;
             self.bytes += st.size;

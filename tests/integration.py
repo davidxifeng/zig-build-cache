@@ -24,13 +24,14 @@ def age(path, seconds):
     os.utime(path, (t, t))
 
 
-def expire_receipts(local):
+def expire_receipts(local, seconds=7300):
     # Simulate a second sweep after the full grace period. Payload timestamps,
     # manifest identities and the project idle clock stay untouched.
     path = local / ".zig-cache-reclaim-v1"
     checksum, data = path.read_bytes().split(b"\n", 1)
     assert checksum == hashlib.sha256(data).hexdigest().encode()
-    body = b"".join(row.rsplit(b" ", 1)[0] + b" 1\n" for row in data.splitlines())
+    stamp = str(int(time.time()) - seconds).encode()
+    body = b"".join(row.rsplit(b" ", 1)[0] + b" " + stamp + b"\n" for row in data.splitlines())
     path.write_bytes(hashlib.sha256(body).hexdigest().encode() + b"\n" + body)
 
 
@@ -392,6 +393,105 @@ exit "${STATUS:-0}"
         (local / ".zig-cache-history-v1").write_bytes(hashlib.sha256(data).hexdigest().encode() + b"\n" + data)
         return paths
 
+    def test_repair_only_fully_vanished_tasks_after_a_cache_reset(self):
+        self.env.update(ZCACHE_AUTO_GC="off", ZCACHE_MAX_MIB="1")
+        local = self.register("reset")
+        current, = self.add_generations(local, [1100000])
+        history = local / ".zig-cache-history-v1"
+        task, old, older = ("b" * 32, "c" * 32, "d" * 32)
+        data = history.read_bytes().split(b"\n", 1)[1]
+        data += f"{task} {old} 0\n{task} {older} 1\n".encode()
+        saved = hashlib.sha256(data).hexdigest().encode() + b"\n" + data
+        history.write_bytes(saved)
+
+        def sweep():
+            self.cli("build", cwd=self.base / "reset", ZCACHE_AUTO_GC="always")
+            return json.loads((self.store / ".last-gc").read_text().splitlines()[-1])["metrics"]
+
+        for key in (task, old, older):
+            obj = local / "o" / key
+            obj.mkdir()
+            self.assertEqual(sweep()["missing_manifests"], 1)
+            self.assertEqual(history.read_bytes(), saved)
+            obj.rmdir()
+        # A trace or an unfinished manifest also preserves all versions.
+        trace = local / ".zig-cache-usage-v1"
+        report = f"{int(time.time())} {'f'*32} 1 {older}\n".encode()
+        trace.write_bytes(hashlib.sha256(report).hexdigest().encode() + b"\n" + report)
+        self.assertIn("MissingManifest", self.cli("gc", "--apply"))
+        trace.unlink()
+        pending = local / "h" / task
+        pending.touch()
+        self.assertNotIn("Repaired", self.cli("gc", "--apply", "--explain"))
+        pending.unlink()
+        self.assertIn("Would repair history for 1 vanished task", self.cli("gc", "--explain"))
+        self.assertIn("1 vanished task can be repaired", self.cli("stats"))
+        self.assertEqual(history.read_bytes(), saved)
+        metrics = sweep()
+        self.assertEqual(metrics["repaired_tasks"], 1)
+        self.assertEqual(metrics["invalid_metadata"], 0)
+        self.assertNotIn(task, history.read_text())
+        self.assertTrue(current.exists())
+        self.assertEqual(sweep()["repaired_tasks"], 0)
+        self.assertNotIn("Skipped object analysis", self.cli("gc", "--explain"))
+
+    def test_expired_temp_requires_pressure_gone_parent_and_one_hour_idle(self):
+        self.env["ZCACHE_AUTO_GC"] = "off"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "workspace"
+            repo.mkdir()
+            local = Path(self.cli("build", cwd=repo).strip())
+            (local / "large").write_bytes(bytes(1100000))
+            opts = dict(ZCACHE_MAX_MIB="1")
+            age(local.parent, 3700)
+            self.cli("gc", "--apply", **opts)
+            repo.rmdir()
+            self.cli("gc", "--apply", **opts)
+            self.assertTrue(local.is_dir(), "a missing subproject is insufficient")
+        age(local.parent, 3500)
+        self.cli("gc", "--apply", **opts)
+        age(local.parent, 3700)
+        self.cli("gc", "--apply")
+        self.assertTrue(local.is_dir())
+        trace = local / ".zig-cache-usage-v1"
+        sample = f"{int(time.time())} {'a'*32} 1 {'b'*32}\n".encode()
+        trace.write_bytes(hashlib.sha256(sample).hexdigest().encode() + b"\n" + sample)
+        self.assertIn("traced within 24h", self.cli("gc", "--apply", "--explain", **opts))
+        trace.unlink()
+        fd = os.open(local.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            self.cli("gc", "--apply", **opts)
+        finally:
+            os.close(fd)
+        self.assertIn("vanished temporary project", self.cli("gc", "--explain", **opts))
+        self.assertTrue(local.is_dir())
+        self.cli("build", ZCACHE_AUTO_GC="always", **opts)
+        record = json.loads((self.store / ".last-gc").read_text().splitlines()[-1])
+        self.assertEqual(record["metrics"]["expired_temp_projects"], 1)
+        self.assertEqual(record["metrics"]["no_objects"], 1)
+        self.assertEqual(record["metrics"]["unsupported_projects"], 0)
+        self.assertFalse(local.exists())
+        self.assertTrue((local.parent / "owner").is_file())
+        self.assertFalse(root.exists())
+
+    def test_two_hour_replacement_grace_and_preserve_missing_normal_project(self):
+        local = self.register("permanent")
+        current, previous = self.add_generations(local, [1100000, 50000], age_seconds=7100)
+        self.cli("gc", "--apply")
+        self.assertTrue(previous.exists())
+        history = local / ".zig-cache-history-v1"
+        body = history.read_bytes().split(b"\n", 1)[1]
+        body = re.sub(rb" [0-9]{10}\n", f" {int(time.time()) - 7250}\n".encode(), body)
+        history.write_bytes(hashlib.sha256(body).hexdigest().encode() + b"\n" + body)
+        self.assertIn("superseded for 2h", self.cli("gc", "--apply", "--explain"))
+        self.assertFalse(previous.exists())
+        (self.base / "permanent").rmdir()
+        age(local.parent, 5 * 3600)
+        self.cli("gc", "--apply", ZCACHE_MAX_MIB="1")
+        self.assertTrue(current.exists())
+
     def test_automatic_budget_pressure_respects_lru_and_cooldown(self):
         oldest, newer, recent = [self.register(n) for n in ("old", "new", "recent")]
         current, previous = self.add_generations(oldest, [100000, 350000])
@@ -420,7 +520,7 @@ exit "${STATUS:-0}"
         # satisfies the budget, so the new replacement gets its normal grace.
         preview = self.cli("gc", "--explain", **small)
         self.assertIn("Generation 3", preview)
-        self.assertIn(f"Keep {previous.name}  replaced less than 24h ago", preview)
+        self.assertIn(f"Keep {previous.name}  replaced less than 2h ago", preview)
         self.assertNotIn("Whole cache", preview)
         self.assertTrue(older.exists())
         self.cli("gc", "--apply", **small)
@@ -443,7 +543,7 @@ exit "${STATUS:-0}"
         local = self.register("example")
         current, previous = self.add_generations(local, [100, 200], age_seconds=DAY + 1)
         self.assertNotIn("Would remove", self.cli("gc", ZCACHE_KEEP_GENERATIONS="2"))
-        self.assertIn("superseded for 24h", self.cli("gc", "--explain", "--apply"))
+        self.assertIn("superseded for 2h", self.cli("gc", "--explain", "--apply"))
         self.assertTrue(current.exists())
         self.assertFalse(previous.exists())
 
@@ -658,7 +758,7 @@ exit "${STATUS:-0}"
 
     def test_adoption_preserves_scratch_and_gc_rechecks_files(self):
         repo, cache = self.existing()
-        obj = self.scratch_object(cache)
+        obj = self.scratch_object(cache, seconds=5400)
         fingerprint = (obj.stat().st_ino, obj.read_bytes(), obj.stat().st_mtime_ns)
         self.assertIn("temporary object", self.cli("adopt", cwd=repo))
         self.assertFalse(self.store.exists())
@@ -666,7 +766,7 @@ exit "${STATUS:-0}"
         local = next(self.store.glob("*/local"))
         moved = local / obj.relative_to(cache)
         self.assertEqual(fingerprint, (moved.stat().st_ino, moved.read_bytes(), moved.stat().st_mtime_ns))
-        self.assertIn("modified within 24h", self.cli("gc", "--explain", "--apply"))
+        self.assertIn("modified within 2h", self.cli("gc", "--explain", "--apply"))
         self.cli("restore", "--apply", cwd=repo)
         self.assertEqual(fingerprint, (obj.stat().st_ino, obj.read_bytes(), obj.stat().st_mtime_ns))
         self.cli("adopt", "--apply", cwd=repo)
@@ -1754,6 +1854,100 @@ pub fn build(b: *std.Build) void {
         self.assertGreater(metrics["strip_bytes"], 0)
         self.assertTrue(extra.exists())
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS Mach-O artifacts")
+    def test_cross_task_strip_and_dylib_keep_verified_newer_builds(self):
+        repo = self.base / "variants"
+        (repo / "src").mkdir(parents=True)
+        (repo / "build.zig").write_text("""const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const alt = b.option(bool, "alt", "Use another source") orelse false;
+    const path = b.path(if (alt) "src/b.zig" else "src/a.zig");
+    const exe = b.addExecutable(.{ .name = "demo", .root_module = b.createModule(.{
+        .root_source_file = path, .target = b.graph.host, .optimize = .ReleaseFast, .strip = true,
+    }) });
+    const strip = b.addSystemCommand(&.{ "xcrun", "strip", "-x", "-o" });
+    const result = strip.addOutputFileArg("demo");
+    strip.addFileArg(exe.getEmittedBin());
+    b.getInstallStep().dependOn(&b.addInstallBinFile(result, "demo").step);
+    const lib = b.addLibrary(.{ .name = "sample", .linkage = .dynamic, .root_module = b.createModule(.{
+        .root_source_file = path, .target = b.graph.host, .optimize = .ReleaseFast, .strip = true,
+    }) });
+    lib.install_name = "@rpath/libsample.dylib";
+    b.installArtifact(lib);
+}
+""")
+        def source(i):
+            return ('pub fn main() void { @import("std").debug.print("' + str(i)
+                    + '", .{}); }\nexport fn sample() u32 { return ' + str(i) + '; }\n')
+
+        def build(alt, **options):
+            return self.cli("build", "-Dalt=" + alt, "--summary", "all", real=True, cwd=repo, **options)
+
+        original = repo / "src/a.zig"
+        original.write_text(source(1))
+        (repo / "src/b.zig").write_text(source(2))
+        build("false", ZCACHE_AUTO_GC="off")
+        local, = self.store.glob("*/local")
+        (local / "padding").write_bytes(bytes(1024**2))
+        old_lib, = local.glob("o/*/libsample.dylib")
+        old_exe, = (p.with_name("demo") for p in local.glob("o/*/demo_zcu.o"))
+        old_strip, = set(local.glob("o/*/demo")) - {old_exe}
+        build("true", ZCACHE_AUTO_GC="off")
+        new_lib, = set(local.glob("o/*/libsample.dylib")) - {old_lib}
+        new_strip, = (p for p in local.glob("o/*/demo") if p != old_strip and
+                      not p.with_name("demo_zcu.o").exists())
+        new_exe, = set(local.glob("o/*/demo")) - {old_exe, old_strip, new_strip}
+        small = dict(real=True, ZCACHE_MAX_MIB="1")
+
+        def preview(**opts):
+            return self.cli("gc", "--explain", **small, **opts)
+
+        def protected():
+            result = preview()
+            self.assertNotIn("strip chain with changed", result)
+            self.assertNotIn("dynamic library with changed", result)
+
+        protected()  # A newer name match alone does not supersede a task.
+        original.write_text(source(3))
+        result = preview()
+        self.assertIn("strip chain with changed Zig source", result)
+        self.assertIn(f"Includes stripped output o/{old_strip.parent.name}", result)
+        self.assertNotIn(f"Keep {old_strip.parent.name}", result)
+        self.assertIn("dynamic library with changed Zig source", result)
+        self.assertNotIn("Would remove", preview(ZCACHE_KEEP_GENERATIONS="2"))
+        with new_strip.open("rb") as strip_file, new_lib.open("rb") as lib_file:
+            for f in (strip_file, lib_file):
+                fcntl.flock(f, fcntl.LOCK_SH)
+            protected()
+            self.cli("gc", "--apply", **small)
+        self.assertTrue(all(p.exists() for p in (old_exe, old_strip, old_lib)))
+        # An extra file or another install ID prevents a cross-task match.
+        unexpected = old_strip.with_name("extra")
+        unexpected.touch()
+        lib_stat = old_lib.stat()
+        binary = old_lib.read_bytes()
+        self.assertIn(b"@rpath/libsample.dylib", binary)
+        old_lib.write_bytes(binary.replace(b"@rpath/libsample.dylib", b"/other/libsample.dylib"))
+        os.utime(old_lib, ns=(lib_stat.st_atime_ns, lib_stat.st_mtime_ns))
+        protected()
+        old_lib.write_bytes(binary)
+        os.utime(old_lib, ns=(lib_stat.st_atime_ns, lib_stat.st_mtime_ns))
+        unexpected.unlink()
+        warm = build("true", ZCACHE_AUTO_GC="always", ZCACHE_MAX_MIB="1")
+        self.assertRegex(warm, r"compile exe demo .*cached")
+        metrics = json.loads((self.store / ".last-gc").read_text().splitlines()[-1])["metrics"]
+        self.assertGreater(metrics["strip_bytes"], 0)
+        self.assertGreater(metrics["dylib_bytes"], 0)
+        self.assertFalse(any(p.parent.exists() for p in (old_exe, old_strip, old_lib)))
+        self.assertTrue(all(p.exists() for p in (new_exe, new_strip, new_lib)))
+        expire_receipts(local)
+        self.assertIn("Pruned 3", self.cli("gc", "--apply", **small))
+        warm = build("true", ZCACHE_AUTO_GC="off")
+        self.assertRegex(warm, r"compile exe demo .*cached")
+        self.assertRegex(warm, r"compile lib sample .*cached")
+        self.assertRegex(warm, r"run xcrun.*cached")
+        build("false", ZCACHE_AUTO_GC="off")
+
     def test_orphan_needs_two_sweeps_unchanged_pair_and_newer_known_output(self):
         self.env.update(ZCACHE_AUTO_GC="always", ZCACHE_MAX_MIB="1")
         local = self.register("orphan")
@@ -1783,7 +1977,7 @@ pub fn build(b: *std.Build) void {
         self.cli("gc", "--apply", ZCACHE_KEEP_GENERATIONS="2")
         self.assertFalse(state.exists())
         for _ in range(2):
-            self.assertIn("needs confirmation after 24h", self.cli("gc", "--explain"))
+            self.assertIn("needs confirmation after 2h", self.cli("gc", "--explain"))
             self.assertFalse(state.exists())
         self.register("orphan")
         self.assertEqual(last()["pending_orphans"], 1)
@@ -1791,6 +1985,8 @@ pub fn build(b: *std.Build) void {
         self.assertIn("Awaiting confirmation: 1", self.cli("stats"))
         self.cli("gc", "--apply")
         self.assertTrue(orphan.exists())
+        expire_receipts(local, 7100)
+        self.assertIn("needs confirmation after 2h", self.cli("gc", "--explain"))
         expire_receipts(local)
         original = state.read_bytes()
         state.write_bytes(original + b"x")
@@ -1996,7 +2192,7 @@ pub fn build(b: *std.Build) void {
         (other / "src/main.zig").write_text(source.read_text().replace("first", "third"))
         build(other, b"third")
         index_before = history.read_bytes()
-        self.assertIn("less than 24h", self.cli("gc", "--explain", real=True, ZCACHE_MAX_MIB="2048"))
+        self.assertIn("less than 2h", self.cli("gc", "--explain", real=True, ZCACHE_MAX_MIB="2048"))
         # No amount of pressure may remove an object without history.
         foreign = local / "o" / ("a" * 32)
         foreign.mkdir()
@@ -2017,7 +2213,7 @@ pub fn build(b: *std.Build) void {
         body = index_before.split(b"\n", 1)[1]
         aged = re.sub(rb" " + first.encode() + rb" [0-9]+", b" " + first.encode() + b" 1", body)
         history.write_bytes(hashlib.sha256(aged).hexdigest().encode() + b"\n" + aged)
-        self.assertIn("superseded for 24h", self.cli("gc", "--explain", real=True, ZCACHE_MAX_MIB="2048"))
+        self.assertIn("superseded for 2h", self.cli("gc", "--explain", real=True, ZCACHE_MAX_MIB="2048"))
         history.write_bytes(index_before)
         preview = self.cli("gc", real=True)
         self.assertIn("Would remove", preview)

@@ -71,7 +71,7 @@ pub const State = struct {
     pub fn due(self: *const State) bool {
         var marks = self.empty.valueIterator();
         while (marks.next()) |mark| {
-            if (self.now - mark.since >= c.day) return true;
+            if (self.now - mark.since >= c.grace) return true;
         }
         return false;
     }
@@ -80,7 +80,7 @@ pub const State = struct {
         if (self.old.get(key)) |prev| {
             if (c.eq(&prev.identity, &id) and prev.since <= self.now) {
                 try self.observed.put(app.alloc, key, prev);
-                return self.now - prev.since >= c.day;
+                return self.now - prev.since >= c.grace;
             }
         }
         self.dirty = true;
@@ -108,7 +108,7 @@ pub const State = struct {
                 self.dirty = true;
                 continue;
             }
-            if (self.now - mark.since >= c.day and !snap.live.contains(key) and !traces.seen.contains(key))
+            if (self.now - mark.since >= c.grace and !snap.live.contains(key) and !traces.seen.contains(key))
                 try self.retire.append(app.alloc, key);
         }
         for (discard.items) |key| _ = self.empty.remove(key);

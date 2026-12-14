@@ -1,9 +1,10 @@
 //! A preview and an actual sweep use the same plan. Logical sizes exclude
-//! busy entries and metadata. The size budget can retire old generations
-//! but cannot evict a project. Expiry and an opt-in disk reserve are separate.
+//! busy entries and metadata. Size pressure can retire old generations and
+//! vanished temporary workspaces. Expiry and a disk reserve are separate.
 const std = @import("std");
 const c = @import("common.zig");
 const disk = @import("disk.zig");
+const temporary = @import("temporary.zig");
 const reclaim = @import("reclaim.zig");
 const schedule = @import("schedule.zig");
 const store = @import("store.zig");
@@ -143,12 +144,12 @@ const Sweep = struct {
                 continue;
             };
             defer item.close(app);
-            if (item.age(self.now) < c.day) {
-                if (self.explain) try app.print("  Keep tmp/{s}  modified within 24h\n", .{&key});
+            if (item.age(self.now) < c.grace) {
+                if (self.explain) try app.print("  Keep tmp/{s}  modified within 2h\n", .{&key});
                 continue;
             }
             const name = try app.join(&.{ "tmp", &key, item.name });
-            if (self.explain) try app.print("  Temporary Zig object unchanged for 24h\n", .{});
+            if (self.explain) try app.print("  Temporary Zig object unchanged for 2h\n", .{});
             if (self.mode != .preview) try item.remove(app, tmp) else try item.check(app, tmp);
             try self.account(name, item.stat.size, entry.info.label);
             self.metrics.scratch_bytes += item.stat.size;
@@ -162,9 +163,9 @@ const Sweep = struct {
         defer dir.close(app.io);
         const local = try dir.openDir(app.io, "local", c.open_options);
         defer local.close(app.io);
-        const o = local.openDir(app.io, "o", c.open_options) catch {
-            self.metrics.unsupported_projects += 1;
-            if (self.explain) try app.print("  Skip object analysis: no usable object directory\n", .{});
+        const o = local.openDir(app.io, "o", c.open_options) catch |err| {
+            if (err == error.FileNotFound) self.metrics.no_objects += 1 else self.metrics.invalid_metadata += 1;
+            if (self.explain) try app.print("  Skip object analysis: no usable object directory ({s})\n", .{@errorName(err)});
             return;
         };
         defer o.close(app.io);
@@ -173,12 +174,14 @@ const Sweep = struct {
         var scratch = app;
         scratch.alloc = arena.allocator();
         const traces = usage.load(scratch, local, self.now) catch {
+            self.metrics.invalid_usage += 1;
             self.metrics.invalid_metadata += 1;
             if (self.mode != .automatic) try app.print("Skipped object analysis for {s} (InvalidUsage)\n", .{entry.info.label});
             return;
         };
         if (self.explain) try traces.summary().report(app);
         var state = reclaim.State.load(scratch, local, self.now) catch {
+            self.metrics.invalid_reclaim_index += 1;
             self.metrics.invalid_metadata += 1;
             if (self.mode != .automatic) try app.print("Skipped object analysis for {s} (InvalidReclaimIndex)\n", .{entry.info.label});
             return;
@@ -197,8 +200,17 @@ const Sweep = struct {
             switch (err) {
                 error.WouldBlock => self.metrics.locked_manifests += 1,
                 error.SourceChanged => self.metrics.changed_projects += 1,
-                error.NoManifests => self.metrics.unsupported_projects += 1,
-                else => self.metrics.invalid_metadata += 1,
+                error.NoManifests => self.metrics.no_manifests += 1,
+                error.IncompleteManifest => self.metrics.incomplete_manifests += 1,
+                else => {
+                    self.metrics.invalid_metadata += 1;
+                    switch (err) {
+                        error.MissingManifest => self.metrics.missing_manifests += 1,
+                        error.HistoryOutOfDate => self.metrics.history_out_of_date += 1,
+                        error.InvalidHistory => self.metrics.invalid_history += 1,
+                        else => {},
+                    }
+                },
             }
             if (self.mode != .automatic) try app.print("Skipped object analysis for {s} ({s})\n", .{ entry.info.label, @errorName(err) });
             return;
@@ -209,14 +221,14 @@ const Sweep = struct {
         };
         if (self.explain and traces.peak > 0) try app.print("  Tracked on disk: {d:.2} MiB\n", .{c.sizeMiB(plan.tracked)});
         for (plan.items) |obj| {
-            const expired = self.now - obj.since() >= c.day;
+            const expired = self.now - obj.since() >= c.grace;
             const pressure = obj.last_seen != null and plan.tracked > traces.budget();
             if (!expired and !pressure and !self.needsSpace()) {
-                if (self.explain) try app.print("  Keep {s}  replaced less than 24h ago, within budget\n", .{&obj.key});
+                if (self.explain) try app.print("  Keep {s}  replaced less than 2h ago, within budget\n", .{&obj.key});
                 continue;
             }
             if (self.explain) try app.print("  Generation {d} of {s}  {s}\n", .{
-                obj.proof.generation, &obj.proof.input, if (expired) "superseded for 24h" else if (pressure) "over trace budget" else self.pressureReason(),
+                obj.proof.generation, &obj.proof.input, if (expired) "superseded for 2h" else if (pressure) "over trace budget" else self.pressureReason(),
             });
             try self.remove(o, &obj.key, obj.bytes, entry.info.label);
             self.metrics.generation_bytes += obj.bytes;
@@ -241,17 +253,21 @@ const Sweep = struct {
                     .changed_history => "older generation of changed Zig source",
                     .superseded_test => "superseded test executable",
                     .superseded_strip => "superseded strip chain",
+                    .changed_strip => "strip chain with changed Zig source",
+                    .changed_dylib => "dynamic library with changed Zig source",
                     .orphan => "confirmed unreferenced pair",
                     .adopted_output => "pre-adoption compiler output",
                 };
                 try app.print("  Pressure: {s}  {s}\n", .{ reason, item.name });
+                if (item.child) |child| try app.print("    Includes stripped output o/{s}\n", .{&child.key});
                 for ([_]?store.Key{ item.run, item.owner }) |maybe| {
                     if (maybe) |input| try app.print("    {s} h/{s}\n", .{ if (locks.apply) "Invalidated" else "Would invalidate", &input });
                 }
             }
             switch (item.reason) {
                 .superseded_test => self.metrics.test_bytes += bytes,
-                .superseded_strip => self.metrics.strip_bytes += bytes,
+                .superseded_strip, .changed_strip => self.metrics.strip_bytes += bytes,
+                .changed_dylib => self.metrics.dylib_bytes += bytes,
                 .orphan => self.metrics.orphan_bytes += bytes,
                 .changed_source, .changed_history => self.metrics.stale_bytes += bytes,
                 .adopted_output => self.metrics.adopted_bytes += bytes,
@@ -266,7 +282,7 @@ const Sweep = struct {
         if (locks.apply) try state.save(scratch, local);
     }
 
-    fn evict(self: *Sweep, entry: Entry) !void {
+    fn evict(self: *Sweep, entry: Entry, vanished: bool) !void {
         const dir = try self.reacquire(entry) orelse return;
         defer dir.close(self.app.io);
         const local = try dir.openDir(self.app.io, "local", c.open_options);
@@ -281,13 +297,17 @@ const Sweep = struct {
                 return;
             }
         }
+        if (vanished and !temporary.vanished(self.app, entry.info.label)) return;
         if (self.explain) {
-            if (self.now - entry.info.used.toSeconds() >= 7 * c.day) {
+            if (vanished) {
+                try self.app.print("  Whole cache: vanished temporary project, idle for at least 1h\n", .{});
+            } else if (self.now - entry.info.used.toSeconds() >= 7 * c.day) {
                 try self.app.print("  Whole cache: idle for 7 days\n", .{});
             } else try self.app.print("  Whole cache: low disk space, least recently used\n", .{});
         }
         try self.remove(dir, "local", entry.bytes, entry.info.label);
         self.metrics.project_bytes += entry.bytes;
+        if (vanished) self.metrics.expired_temp_projects += 1;
         if (self.mode != .preview) {
             dir.deleteFile(self.app.io, store.origin) catch |err| if (err != error.FileNotFound) return err;
         }
@@ -331,7 +351,12 @@ const Sweep = struct {
             for (entries) |*entry| {
                 if (self.explain) try self.app.print("Project {s}  Zig {s}\n", .{ entry.info.label, entry.info.version });
                 if (self.now - entry.info.used.toSeconds() >= 7 * c.day) {
-                    try self.evict(entry.*);
+                    try self.evict(entry.*, false);
+                    entry.bytes = 0;
+                } else if (self.needsSpace() and self.now - entry.info.used.toSeconds() >= c.hour and
+                    temporary.vanished(self.app, entry.info.label))
+                {
+                    try self.evict(entry.*, true);
                     entry.bytes = 0;
                 } else if (manifest.supported(compiler) and c.eq(entry.info.version, compiler)) {
                     try self.trim(entry);
@@ -346,7 +371,7 @@ const Sweep = struct {
                 if (self.removed >= self.shortfall) break;
                 if (entry.bytes == 0) continue;
                 if (self.now - entry.info.used.toSeconds() >= c.hour) {
-                    try self.evict(entry);
+                    try self.evict(entry, false);
                 } else if (self.explain) try self.app.print("Keep project {s}  used within the last hour\n", .{entry.info.label});
             }
         }
@@ -362,7 +387,7 @@ const Sweep = struct {
         });
         if (self.total > self.limit) {
             try self.app.print("Over budget by {d:.1} MiB.\n", .{c.sizeMiB(self.total - self.limit)});
-            if (self.mode != .stats) try self.app.print("The size budget alone never removes a whole project cache.\n", .{});
+            if (self.mode != .stats) try self.app.print("The size budget alone never removes an existing project cache.\n", .{});
         }
     }
 };

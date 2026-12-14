@@ -122,7 +122,10 @@ pub const Snapshot = struct {
     }
 
     fn scan(app: c.App, cache: c.Dir, mode: Mode) !Snapshot {
-        const h = try cache.openDir(app.io, "h", c.open_options);
+        const h = cache.openDir(app.io, "h", c.open_options) catch |err| {
+            if (err == error.FileNotFound and mode == .managed) return error.NoManifests;
+            return err;
+        };
         defer h.close(app.io);
         const pressure = mode == .managed and mode.managed.pressure;
         const hold_all = pressure or (mode == .managed and mode.managed.retiring);

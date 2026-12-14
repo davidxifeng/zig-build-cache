@@ -4,6 +4,7 @@ pub const Dir = std.Io.Dir;
 pub const mib = 1024 * 1024;
 pub const hour = 3600;
 pub const day = 24 * hour;
+pub const grace = 2 * hour;
 pub const open_options: Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
 
 pub fn eq(a: Str, b: Str) bool {
