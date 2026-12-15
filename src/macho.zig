@@ -11,10 +11,10 @@ const Identity = struct {
     platform: ?u32 = null,
 
     // A new link has a new UUID. Compare it only within one strip chain.
-    // Retention across tasks also distinguishes CPU subtype and install ID.
+    // Retention across tasks also distinguishes CPU subtype, platform and install ID.
     fn family(self: Identity, app: c.App, name: c.Str) !store.Key {
-        return store.keyFor(try std.fmt.allocPrint(app.alloc, "{s}{s}{s}", .{
-            &self.cpu, &(self.install_name orelse @as(store.Key, @splat(0))), name,
+        return store.keyFor(try std.fmt.allocPrint(app.alloc, "{s}{d}:{s}{s}", .{
+            &self.cpu, self.platform orelse 0, &(self.install_name orelse @as(store.Key, @splat(0))), name,
         }));
     }
 };
@@ -66,7 +66,7 @@ pub fn stripped(app: c.App, parent: *const Payload, child: *const Payload) !?sto
         if (!c.eq(part.name, output.name) or output.stat.size >= part.stat.size) return null;
         const before = try macho(app.io, part.file, null) orelse return null;
         const after = try macho(app.io, output.file, null) orelse return null;
-        if (!std.meta.eql(before, after) or before.platform != 1) return null;
+        if (!std.meta.eql(before, after) or (before.platform orelse 0) == 0) return null;
         return try before.family(app, part.name);
     }
     return null;
@@ -77,7 +77,7 @@ pub fn dylib(app: c.App, payload: *const Payload) !?store.Key {
     for (payload.parts[0..payload.len]) |part| {
         if (part.kind != .dylib) continue;
         const image = try macho(app.io, part.file, part.name) orelse return null;
-        if (image.platform != 1) return null;
+        if ((image.platform orelse 0) == 0) return null;
         return try image.family(app, part.name);
     }
     return null;

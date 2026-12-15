@@ -16,9 +16,9 @@ const disk = @import("disk.zig");
 const gc = @import("gc.zig");
 const schedule = @import("schedule.zig");
 const Str = c.Str;
-const version = "0.17.0";
+const version = "0.18.0";
 const help =
-    \\zig-cache 0.17.0  |  Manage local Zig build caches
+    \\zig-cache 0.18.0  |  Manage local Zig build caches
     \\
     \\  zig-cache build [args...]        Build with a managed cache
     \\  zig-cache trace [step] [-D...]   Build and record generated outputs
@@ -59,9 +59,23 @@ fn invoke(app: c.App, args: []const Str, tracing: bool) !u8 {
     const argv = try app.alloc.alloc(Str, args.len + 1);
     argv[0] = app.zig;
     @memcpy(argv[1..], args);
-    if (tracing and app.env.get("ZIG_LOCAL_CACHE_DIR") != null) return error.UnmanagedTrace;
-    if (!tracing and (!manages(args) or app.env.get("ZIG_LOCAL_CACHE_DIR") != null)) {
+    if (!tracing and !manages(args)) {
+        cache_paths.clearInheritedLocal(app.env);
         return std.process.replace(app.io, .{ .argv = argv, .environ_map = app.env });
+    }
+    if (cache_paths.hasExplicitUserLocal(app.env)) {
+        if (tracing) return error.UnmanagedTrace;
+        return std.process.replace(app.io, .{ .argv = argv, .environ_map = app.env });
+    }
+    if (app.env.get("ZIG_LOCAL_CACHE_DIR") != null) {
+        const current_base = try store.project(app, args);
+        if (cache_paths.resolveInheritedLocal(app.env, current_base) != null) {
+            if (tracing) {
+                cache_paths.clearInheritedLocal(app.env);
+            } else {
+                return std.process.replace(app.io, .{ .argv = argv, .environ_map = app.env });
+            }
+        }
     }
     try cache_paths.check(app, null, args);
     const policy = try schedule.Policy.read(app);
@@ -80,13 +94,15 @@ fn invoke(app: c.App, args: []const Str, tracing: bool) !u8 {
         const lease = try store.acquire(app, desc);
         defer lease.close(app.io);
         var env = try app.env.clone(app.alloc);
-        try env.put("ZIG_LOCAL_CACHE_DIR", try app.join(&.{ app.root, desc.name, "local" }));
+        const managed_local = try app.join(&.{ app.root, desc.name, "local" });
+        try env.put("ZIG_LOCAL_CACHE_DIR", managed_local);
+        try env.put(cache_paths.active_local_env, managed_local);
+        try env.put(cache_paths.active_project_env, base);
         var outputs: trace.Outputs = .empty;
-        const result = if (tracing) try trace.run(app, &env, lease, args[1..], &outputs) else normal: {
+        const result = if (tracing) try trace.run(app, &env, args[1..], &outputs) else normal: {
             var child = try std.process.spawn(app.io, .{
                 .argv = argv,
                 .environ_map = &env,
-                .inherit_dirs = &.{lease},
             });
             break :normal try child.wait(app.io);
         };
@@ -255,7 +271,9 @@ test "explicit cache settings win but program arguments are opaque" {
 
 test {
     _ = @import("global_payload.zig");
+    _ = @import("macho.zig");
     _ = @import("pressure.zig");
+    _ = @import("reclaim.zig");
     _ = @import("temporary.zig");
     _ = project;
     _ = cache_paths;

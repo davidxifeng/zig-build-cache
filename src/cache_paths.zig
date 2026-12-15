@@ -4,6 +4,37 @@ const std = @import("std");
 const c = @import("common.zig");
 const Dir = c.Dir;
 const Str = c.Str;
+pub const active_local_env = "ZCACHE_ACTIVE_LOCAL";
+pub const active_project_env = "ZCACHE_ACTIVE_PROJECT";
+
+pub fn hasExplicitUserLocal(env: *const std.process.Environ.Map) bool {
+    const val = env.get("ZIG_LOCAL_CACHE_DIR") orelse return false;
+    const active = env.get(active_local_env) orelse return true;
+    return !c.eq(val, active);
+}
+
+pub fn clearInheritedLocal(env: *std.process.Environ.Map) void {
+    if (env.get("ZIG_LOCAL_CACHE_DIR")) |val| {
+        if (env.get(active_local_env)) |active| {
+            if (c.eq(val, active)) _ = env.swapRemove("ZIG_LOCAL_CACHE_DIR");
+        }
+    }
+    _ = env.swapRemove(active_local_env);
+    _ = env.swapRemove(active_project_env);
+}
+
+pub fn resolveInheritedLocal(env: *std.process.Environ.Map, project_base: ?Str) ?Str {
+    const val = env.get("ZIG_LOCAL_CACHE_DIR") orelse return null;
+    const active = env.get(active_local_env) orelse return val;
+    if (!c.eq(val, active)) return val;
+    if (project_base) |base| {
+        if (env.get(active_project_env)) |proj| {
+            if (c.eq(base, proj)) return val;
+        }
+    }
+    clearInheritedLocal(env);
+    return null;
+}
 
 // Configure the child compiler and all read-only reports from the same
 // environment. Never use the shared parent as a target for either collector.

@@ -31,6 +31,7 @@ pub const Metrics = struct {
     unsupported_projects: usize = 0,
     changed_projects: usize = 0,
     repaired_tasks: usize = 0,
+    synced_tasks: usize = 0,
     expired_temp_projects: usize = 0,
     missing_manifests: usize = 0,
     history_out_of_date: usize = 0,
@@ -51,8 +52,8 @@ pub const Metrics = struct {
             self.pruned_manifests, self.pending_orphans,  c.sizeMiB(self.pending_bytes), self.locked_outputs,
             self.locked_manifests, self.invalid_metadata, self.unsupported_projects,     self.changed_projects,
         });
-        if (self.repaired_tasks > 0 or self.expired_temp_projects > 0 or self.no_objects > 0 or self.no_manifests > 0 or self.incomplete_manifests > 0)
-            try app.print("  Repaired {d} vanished tasks. Expired {d} temporary projects. No object directory: {d}. No manifests: {d}. Incomplete manifests: {d}.\n", .{ self.repaired_tasks, self.expired_temp_projects, self.no_objects, self.no_manifests, self.incomplete_manifests });
+        if (self.repaired_tasks > 0 or self.synced_tasks > 0 or self.expired_temp_projects > 0 or self.no_objects > 0 or self.no_manifests > 0 or self.incomplete_manifests > 0)
+            try app.print("  Repaired {d} vanished tasks. Synced {d} settled tasks. Expired {d} temporary projects. No object directory: {d}. No manifests: {d}. Incomplete manifests: {d}.\n", .{ self.repaired_tasks, self.synced_tasks, self.expired_temp_projects, self.no_objects, self.no_manifests, self.incomplete_manifests });
         if (self.invalid_metadata > 0)
             try app.print("  Metadata errors: missing manifests {d}, history out of date {d}, invalid history {d}, invalid usage {d}, invalid reclaim index {d}.\n", .{ self.missing_manifests, self.history_out_of_date, self.invalid_history, self.invalid_usage, self.invalid_reclaim_index });
     }

@@ -13,8 +13,10 @@ const Marks = std.AutoHashMapUnmanaged(Hash, Mark);
 pub const filename = ".zig-cache-reclaim-v1";
 
 const Digest = std.crypto.hash.sha2.Sha256;
+// Persist only content and modification identity across sweeps. Background OS
+// scanners (such as macOS provenance/xattr updates) can bump ctime alone.
 fn addStat(d: *Digest, st: std.Io.File.Stat) void {
-    inline for (.{ st.inode, st.size, st.nlink, st.mtime.nanoseconds, st.ctime.nanoseconds }) |value|
+    inline for (.{ st.inode, st.size, st.nlink, st.mtime.nanoseconds }) |value|
         d.update(std.mem.asBytes(&value));
 }
 
@@ -153,3 +155,17 @@ pub const State = struct {
         try index.write(app, local, filename, body.items);
     }
 };
+
+test "persistent receipt identity ignores ctime-only metadata refreshes" {
+    var a = std.mem.zeroes(std.Io.File.Stat);
+    a.kind = .file;
+    a.inode = 42;
+    a.nlink = 1;
+    a.mtime = .fromNanoseconds(1000);
+    a.ctime = .fromNanoseconds(1000);
+    var b = a;
+    b.ctime = .fromNanoseconds(9999);
+    try std.testing.expectEqualSlices(u8, &identity(a), &identity(b));
+    b.mtime = .fromNanoseconds(1001);
+    try std.testing.expect(!c.eq(&identity(a), &identity(b)));
+}

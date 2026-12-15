@@ -1,5 +1,5 @@
-//! A successful, quiescent build can advance an input's output history.
-//! GC can retire dead tasks but never promote an unobserved replacement.
+//! A successful, quiescent build advances an input's output history.
+//! Under an exclusive project lock, GC can sync settled outputs and retire vanished tasks.
 const std = @import("std");
 const c = @import("common.zig");
 const store = @import("store.zig");
@@ -26,6 +26,7 @@ pub const Proof = struct {
 };
 pub const Proofs = struct {
     repaired: usize = 0,
+    synced: usize = 0,
     current: std.AutoHashMapUnmanaged(Hash, void) = .empty,
     has_previous: std.AutoHashMapUnmanaged(Hash, void) = .empty,
     replaced: std.AutoHashMapUnmanaged(Hash, Proof) = .empty,
@@ -95,7 +96,6 @@ pub fn record(app: c.App, lease: c.Dir) !void {
     // A concurrent build may still be changing the manifests. Only the last
     // builder to finish needs to snapshot the settled cache.
     const lock = store.lockFile(lease);
-    lock.unlock(app.io);
     if (!try lock.tryLock(app.io, .exclusive)) return;
     const local = try lease.openDir(app.io, "local", c.open_options);
     defer local.close(app.io);
@@ -111,9 +111,27 @@ pub fn record(app: c.App, lease: c.Dir) !void {
     // inputs until Zig writes a valid replacement.
     var iter = snapshot.outputs.iterator();
     while (iter.next()) |mapping| {
+        const input = mapping.key_ptr.*;
         const output = mapping.value_ptr.*;
-        if (!try exists(app, o, output)) continue;
-        const task = try tasks.getOrPut(app.alloc, mapping.key_ptr.*);
+        if (!try exists(app, o, output)) {
+            if (tasks.get(input)) |versions| {
+                if (c.eq(&versions.items[0].output, &output) and try absent(app, o, input)) {
+                    var all_absent = true;
+                    for (versions.items) |v| {
+                        if (!try absent(app, o, v.output)) {
+                            all_absent = false;
+                            break;
+                        }
+                    }
+                    if (all_absent) {
+                        _ = tasks.remove(input);
+                        changed = true;
+                    }
+                }
+            }
+            continue;
+        }
+        const task = try tasks.getOrPut(app.alloc, input);
         if (!task.found_existing) task.value_ptr.* = .empty;
         if (try advance(app.alloc, task.value_ptr, output, now)) changed = true;
         // Drop metadata for already collected directories on the next build.
@@ -140,10 +158,12 @@ fn gone(app: c.App, o: c.Dir, key: Hash, snapshot: *const manifest.Snapshot, tra
         !traces.seen.contains(key) and try absent(app, o, key);
 }
 
-pub fn proofs(app: c.App, local: c.Dir, o: c.Dir, snapshot: *const manifest.Snapshot, traces: *const Usage, apply: bool) !Proofs {
+pub fn proofs(app: c.App, local: c.Dir, o: c.Dir, snapshot: *const manifest.Snapshot, traces: *const Usage, now: i64, apply: bool) !Proofs {
     var tasks = try load(app, local);
     var result: Proofs = .{};
     var missing: std.ArrayList(Hash) = .empty;
+    var vanished_outputs: std.ArrayList(Hash) = .empty;
+    var dirty = false;
     // Some steps use the input key directly. An unfinished task may also
     // share any historical output with a task that has a valid replacement.
     // Keep these vetoes separate from proofs so iteration order is irrelevant.
@@ -157,15 +177,45 @@ pub fn proofs(app: c.App, local: c.Dir, o: c.Dir, snapshot: *const manifest.Snap
     var iter = tasks.iterator();
     while (iter.next()) |task| {
         const input = task.key_ptr.*;
-        const versions = task.value_ptr.items;
+        const versions = task.value_ptr;
         if (snapshot.unfinished.contains(input)) continue;
         const current = snapshot.outputs.get(input) orelse {
             try missing.append(app.alloc, input);
             continue;
         };
-        if (!c.eq(&versions[0].output, &current) or !try exists(app, o, current)) return error.HistoryOutOfDate;
+        if (try exists(app, o, current)) {
+            if (!c.eq(&versions.items[0].output, &current)) {
+                _ = try advance(app.alloc, versions, current, now);
+                var kept: usize = 1;
+                for (versions.items[1..]) |v| {
+                    if (!try exists(app, o, v.output)) continue;
+                    versions.items[kept] = v;
+                    kept += 1;
+                }
+                versions.shrinkRetainingCapacity(kept);
+                dirty = true;
+                result.synced += 1;
+            }
+        } else {
+            var all_gone = try absent(app, o, input) and !result.protected.contains(input) and !traces.seen.contains(input);
+            if (all_gone) {
+                for (versions.items) |v| {
+                    if (!try absent(app, o, v.output) or result.protected.contains(v.output) or traces.seen.contains(v.output)) {
+                        all_gone = false;
+                        break;
+                    }
+                }
+            }
+            if (all_gone) {
+                try vanished_outputs.append(app.alloc, input);
+                continue;
+            }
+            if (!c.eq(&versions.items[0].output, &current)) return error.HistoryOutOfDate;
+            for (versions.items) |v| try result.protected.put(app.alloc, v.output, input);
+            continue;
+        }
         try result.current.put(app.alloc, input, {});
-        for (versions[1..], 2..) |v, rank| {
+        for (versions.items[1..], 2..) |v, rank| {
             if (try exists(app, o, v.output)) try result.has_previous.put(app.alloc, input, {});
             const proof = try result.replaced.getOrPut(app.alloc, v.output);
             // Shared outputs get the strongest retention of all their users.
@@ -191,11 +241,12 @@ pub fn proofs(app: c.App, local: c.Dir, o: c.Dir, snapshot: *const manifest.Snap
             }
             _ = tasks.remove(key);
         }
-        // The caller holds the exclusive project lock. Commit only after
-        // validating all tasks and never write during stats or a preview.
-        if (apply) try save(app, local, &tasks);
-        result.repaired = missing.items.len;
     }
+    for (vanished_outputs.items) |key| _ = tasks.remove(key);
+    result.repaired = missing.items.len + vanished_outputs.items.len;
+    // The caller holds the exclusive project lock. Commit only after
+    // validating all tasks and never write during stats or a preview.
+    if (apply and (dirty or result.repaired != 0)) try save(app, local, &tasks);
     return result;
 }
 

@@ -294,7 +294,9 @@ pub fn run(app: c.App, direction: Direction, args: []const Str) !u8 {
     }
     if (!all and paths.items.len > 1) return error.InvalidMigrationArguments;
     if (paths.items.len == 0) try paths.append(app.alloc, ".");
-    if (app.env.get("ZIG_LOCAL_CACHE_DIR") != null) return error.UnmanagedMigration;
+    const cache_paths = @import("cache_paths.zig");
+    if (cache_paths.hasExplicitUserLocal(app.env)) return error.UnmanagedMigration;
+    cache_paths.clearInheritedLocal(app.env);
     const compiler = try app.version();
     if (!manifest.supported(compiler)) return error.UnsupportedMigration;
     if (all) {

@@ -16,6 +16,7 @@ import time
 import unittest
 
 BIN = Path(os.environ.get("ZCACHE_BIN", "zig-out/bin/zig-cache")).resolve()
+SHIM = Path(__file__).resolve().parents[1] / "scripts" / "zig-cache-shim"
 DAY = 86400
 
 
@@ -95,6 +96,100 @@ esac
         self.assertFalse(self.store.exists())
         self.cli("build", STATUS="23", status=23)
         self.assertFalse((self.store / ".last-gc").exists())
+
+    def shim_environment(self, compiler):
+        tools = self.base / "user's $(touch INJECTED) tools"
+        tools.mkdir()
+        (tools / "zig-cache").symlink_to(BIN)
+        (tools / "zig").symlink_to(compiler)
+        directory = self.base / ".local/bin"
+        self.env["PATH"] = f"{directory}:{tools}:{self.env['PATH']}"
+        return directory / "zig", tools
+
+    def run_command(self, *args, cwd=None, status=0, **options):
+        if args[0] == SHIM:
+            options["HOME"] = str(self.base)
+        result = subprocess.run(args, cwd=cwd or self.base, text=True, capture_output=True,
+                                env={**self.env, **options}, timeout=180)
+        self.assertEqual(status, result.returncode, (args, result.stdout, result.stderr))
+        return result.stdout + result.stderr
+
+    def test_path_shim_forwards_arguments_and_uninstalls(self):
+        shim, tools = self.shim_environment(self.stub)
+        self.stub.write_text("""#!/bin/sh
+if [ "$1" = version ]; then echo 0.17.1; exit 0; fi
+printf '<%s>\\n' "$ZIG_LOCAL_CACHE_DIR" "$@"
+exit "${STATUS:-0}"
+""")
+        self.assertIn("Active:", self.run_command(SHIM, "install"))
+        inode = shim.stat().st_ino
+        self.run_command(SHIM, "install")
+        self.assertEqual(inode, shim.stat().st_ino)
+        self.assertIn("Active:", self.run_command(SHIM, "status"))
+        self.assertIn("Inactive", self.run_command(SHIM, "status", status=1,
+                                                    PATH=f"{tools}:{self.env['PATH']}"))
+        self.assertEqual(self.run_command("zig", "init"), "<>\n<init>\n")
+        self.assertEqual(self.run_command("zig", "build", "--cache-dir", "x"),
+                         "<>\n<build>\n<--cache-dir>\n<x>\n")
+        self.assertEqual(self.run_command("zig", "test", ZIG_LOCAL_CACHE_DIR="manual"),
+                         "<manual>\n<test>\n")
+        self.assertFalse(self.store.exists())
+        out = self.run_command("zig", "build", "run", "--", "a b", "", "*", "--cache-dir")
+        self.assertIn(f"<{self.store}/", out)
+        self.assertIn("<build>\n<run>\n<-->\n<a b>\n<>\n<*>\n<--cache-dir>\n", out)
+        self.run_command("zig", "build", STATUS="37", status=37)
+        self.assertIn("real Zig compiler", self.run_command("zig", "version", ZCACHE_ZIG=str(shim), status=1))
+        self.assertIn("real Zig compiler", self.run_command("zig", "version", ZCACHE_ZIG=str(BIN), status=1))
+        other = self.base / "other zig"
+        other.write_text("#!/bin/sh\necho 0.16.0\n")
+        other.chmod(0o700)
+        self.assertEqual(self.run_command("zig", "version", ZCACHE_ZIG=str(other)), "0.16.0\n")
+        self.assertFalse((self.base / "INJECTED").exists())
+        self.run_command(SHIM, "uninstall")
+        self.assertFalse(shim.exists())
+        self.assertEqual(self.run_command("zig", "build"), "<>\n<build>\n")
+        self.assertTrue(self.store.exists())
+
+    def test_path_shim_leaves_existing_executables_and_links_untouched(self):
+        _, tools = self.shim_environment(self.stub)
+        directory = self.base / "custom bin"
+        directory.mkdir()
+        target = directory / "zig"
+        args = ("--dir", directory)
+        for source in (None, self.stub, self.base / "missing"):
+            if source:
+                target.symlink_to(source)
+            else:
+                target.write_text("mine")
+            for action in ("install", "uninstall"):
+                self.assertIn("Refusing", self.run_command(SHIM, action, *args, status=1))
+                if source:
+                    self.assertEqual(target.readlink(), source)
+                else:
+                    self.assertEqual(target.read_text(), "mine")
+            target.unlink()
+        self.assertIn("Inactive", self.run_command(SHIM, "install", *args, status=1))
+        self.assertIn("Active:", self.run_command(SHIM, "status", *args, PATH=f"{directory}:{tools}:/usr/bin:/bin"))
+        self.run_command(SHIM, "uninstall", *args)
+
+    def test_path_shim_real_projects_without_shell_setup(self):
+        # The developer's own PATH may already contain a shim.
+        compiler = re.search(r'\.zig_exe = "([^"]+)"', self.run_command("zig", "env"))[1]
+        self.shim_environment(compiler)
+        self.run_command(SHIM, "install")
+        self.assertIn(f'.zig_exe = "{compiler}"', self.run_command("zig", "env"))
+        for name in ("alpha", "beta"):
+            project = self.base / name
+            project.mkdir()
+            self.run_command("zig", "init", cwd=project)
+            self.run_command("zig", "build", cwd=project)
+            out = self.run_command("zig", "build", "--summary", "all", cwd=project)
+            self.assertRegex(out, rf"compile exe {name} .*cached")
+            self.assertTrue((project / "zig-out/bin" / name).is_file())
+            self.assertFalse((project / ".zig-cache").exists())
+            local, = self.store.glob(f"{name}-*/local")
+            self.assertIn(str(local), self.run_command("zig-cache", "doctor", cwd=project))
+        self.assertIn("Managed caches: 2", self.run_command("zig-cache", "stats"))
 
     def test_shell_init_quoting_forwarding_and_conflicts(self):
         for args in [(), ("fish",), ("bash", "zsh")]:
@@ -849,9 +944,11 @@ exit "${STATUS:-0}"
         root = self.use_default_layout()
         # Isolate the local cache move. Native Zig otherwise uses a different
         # global cache, which can invalidate the build even before adoption.
-        native_env = {**self.env, "ZIG_GLOBAL_CACHE_DIR": str(root / "global")}
         repo = self.base / "warm"
         repo.mkdir()
+        # Force the native location even with a user-wide zig shim on PATH.
+        native_env = {**self.env, "ZIG_GLOBAL_CACHE_DIR": str(root / "global"),
+                      "ZIG_LOCAL_CACHE_DIR": str(repo / ".zig-cache")}
         def zig(*args):
             cmd = subprocess.run(["zig", *args], cwd=repo, env=native_env,
                                  capture_output=True, check=True, text=True, timeout=180)
@@ -2238,6 +2335,138 @@ pub fn build(b: *std.Build) void {
         self.assertRegex(build(other, b"third"), r"compile exe demo .*cached")
         build(repo, b"first")
         self.assertFalse((repo / ".zig-cache").exists())
+
+    def test_gc_syncs_settled_outputs_and_repairs_vanished_current_outputs(self):
+        repo = self.base / "settled"
+        repo.mkdir()
+        (repo / "build.zig").write_text("""const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const exe = b.addExecutable(.{ .name = "demo", .root_module = b.createModule(.{
+        .root_source_file = b.path("main.zig"), .target = b.graph.host,
+    }) });
+    b.installArtifact(exe);
+    const check = b.addSystemCommand(&.{ "/bin/test", "!", "-e", "fail" });
+    check.setCwd(b.path("."));
+    check.step.dependOn(&exe.step);
+    b.getInstallStep().dependOn(&check.step);
+}
+""")
+        def build(label, status=0):
+            (repo / "main.zig").write_text(
+                'pub fn main() void { @import("std").debug.print("' + label + '", .{}); }\n')
+            self.cli("build", cwd=repo, status=status, real=True, ZCACHE_AUTO_GC="off")
+
+        build("v1")
+        local, = self.store.glob("*/local")
+        first, = local.glob("o/*/demo")
+        (repo / "fail").touch()
+        build("v2", status=1)
+        second, = set(local.glob("o/*/demo")) - {first}
+        # Without a third successful build, stats and GC sync the settled output instead of failing.
+        small = dict(real=True, ZCACHE_MAX_MIB="1")
+        self.assertIn("1 settled task will sync", self.cli("stats", **small))
+        preview = self.cli("gc", "--explain", **small)
+        self.assertIn("Would sync history for 1 settled task", preview)
+        self.assertIn(first.parent.name, preview)
+        self.assertTrue(first.exists() and second.exists())
+        applied = self.cli("gc", "--apply", "--explain", **small)
+        self.assertIn("Synced history for 1 settled task", applied)
+        self.assertFalse(first.exists())
+        self.assertTrue(second.exists())
+
+        # Externally deleting a recorded current output directory retires that vanished
+        # history row instead of permanently wedging future builds and sweeps.
+        shutil.rmtree(second.parent)
+        self.assertIn("1 vanished task can be repaired", self.cli("stats", **small))
+        self.assertIn("Would repair history for 1 vanished task", self.cli("gc", "--explain", **small))
+        # Scratch cleanup remains isolated even if another broken row triggers MissingManifest.
+        history = local / ".zig-cache-history-v1"
+        stale_obj = self.scratch_object(local, "0123456789abcdef", 2 * DAY)
+        saved_hist = history.read_bytes()
+        bad_task, bad_out = "e" * 32, "f" * 32
+        (local / "o" / bad_out).mkdir()
+        raw = saved_hist.split(b"\n", 1)[1] + f"{bad_task} {bad_out} 0\n".encode()
+        history.write_bytes(hashlib.sha256(raw).hexdigest().encode() + b"\n" + raw)
+        self.assertIn("MissingManifest", self.cli("gc", "--apply", **small))
+        self.assertFalse(stale_obj.exists())
+        (local / "o" / bad_out).rmdir()
+        history.write_bytes(saved_hist)
+        self.assertIn("Repaired history for 1 vanished task", self.cli("gc", "--apply", "--explain", **small))
+        self.assertNotIn("HistoryOutOfDate", self.cli("gc", "--apply", **small))
+
+    def test_ctime_resilience_deleted_sources_archives_and_subprocess_isolation(self):
+        # 1. Subprocess ZIG_LOCAL_CACHE_DIR isolation, --build-file=, and non-inherited lock FD.
+        parent = self.base / "parent-proj"
+        child = self.base / "child-proj"
+        for p in (parent, child):
+            p.mkdir()
+            (p / "build.zig").touch()
+        self.stub.write_text(f"""#!/bin/sh
+if [ "$1" = version ]; then echo 0.17.1; exit 0; fi
+if [ "${{SPAWN_CHILD:-0}}" = 1 ]; then
+    SPAWN_CHILD=0 "{BIN}" build "--build-file={child / 'build.zig'}"
+    sleep 5 >/dev/null 2>&1 &
+    exit 7
+fi
+printf '%s\\n' "$ZIG_LOCAL_CACHE_DIR"
+""")
+        self.cli("build", cwd=parent, status=7, SPAWN_CHILD="1")
+        caches = sorted(self.store.glob("*/local"))
+        self.assertEqual(2, len(caches))
+        # Background sleep from failed parent build must not hold the parent project lock.
+        self.assertIn("Busy projects skipped: 0.", self.cli("gc", "--apply"))
+
+        # 2. Custom-prefix mktemp directory expiry and slight future trace clock skew.
+        with tempfile.TemporaryDirectory(prefix="mecari-check.") as tmp:
+            troot = Path(tmp).resolve()
+            tlocal = Path(self.cli("build", cwd=troot, ZCACHE_AUTO_GC="off").strip())
+            (tlocal / "blob").write_bytes(bytes(1100000))
+        age(tlocal.parent, 3700)
+        usage = caches[0] / ".zig-cache-usage-v1"
+        future = f"{int(time.time()) + 30} {'a'*32} 10 {'b'*32}\n".encode()
+        usage.write_bytes(hashlib.sha256(future).hexdigest().encode() + b"\n" + future)
+        out = self.cli("gc", "--apply", "--explain", ZCACHE_MAX_MIB="1")
+        self.assertNotIn("InvalidUsage", out)
+        self.assertIn("vanished temporary project", out)
+        self.assertFalse(tlocal.exists())
+        usage.unlink()
+
+        # 3. Deleted non-src Zig source, static archive pressure GC, and ctime-only refresh on empty receipt.
+        repo = self.base / "libproj"
+        repo.mkdir()
+        (repo / "a.zig").write_text("export fn val() u32 { return 1; }\n")
+        (repo / "b.zig").write_text("export fn val() u32 { return 2; }\n")
+        (repo / "build.zig").write_text("""const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const use_b = b.option(bool, "b", "Use b") orelse false;
+    const lib = b.addLibrary(.{ .name = "core", .linkage = .static, .root_module = b.createModule(.{
+        .root_source_file = b.path(if (use_b) "b.zig" else "a.zig"), .target = b.graph.host,
+    }) });
+    b.installArtifact(lib);
+}
+""")
+        self.cli("build", cwd=repo, real=True, ZCACHE_AUTO_GC="off")
+        lib_local, = (p for p in self.store.glob("libproj-*/local"))
+        old_lib, = lib_local.glob("o/*/libcore.a")
+        self.cli("build", "-Db=true", cwd=repo, real=True, ZCACHE_AUTO_GC="off")
+        new_lib, = set(lib_local.glob("o/*/libcore.a")) - {old_lib}
+        (lib_local / "pad").write_bytes(bytes(1100000))
+        small = dict(real=True, ZCACHE_MAX_MIB="1")
+        # Removing a.zig marks its manifest stale even outside src/.
+        (repo / "a.zig").unlink()
+        applied = self.cli("gc", "--apply", "--explain", **small)
+        self.assertIn("changed Zig source", applied)
+        self.assertFalse(old_lib.exists())
+        self.assertTrue(new_lib.exists())
+        # Bump ctime alone on the invalidated 0-byte manifest; receipt must survive and prune after 2h.
+        empty_h, = (p for p in (lib_local / "h").glob("?" * 32) if p.stat().st_size == 0)
+        before_st = empty_h.stat()
+        empty_h.chmod(0o600)
+        empty_h.chmod(before_st.st_mode & 0o777)
+        self.assertEqual(before_st.st_mtime_ns, empty_h.stat().st_mtime_ns)
+        expire_receipts(lib_local)
+        self.assertIn("Pruned 1 GC-created empty manifests", self.cli("gc", "--apply", **small))
+        self.assertFalse(empty_h.exists())
 
 
 if __name__ == "__main__":

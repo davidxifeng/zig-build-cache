@@ -19,7 +19,7 @@ mkdir -p dist
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/$name"
-cp zig-out/bin/zig-cache README.md README.zh-CN.md LICENSE "$stage/$name/"
+cp zig-out/bin/zig-cache scripts/zig-cache-shim README.md README.zh-CN.md LICENSE "$stage/$name/"
 export COPYFILE_DISABLE=1
 tar -C "$stage" -czf "dist/$name.tar.gz" "$name"
 cd dist

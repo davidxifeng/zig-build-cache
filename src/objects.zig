@@ -47,23 +47,23 @@ pub const Plan = struct {
     pressure: pressure.Plan = .{},
     items: []Object,
     tracked: u64,
-    live_tmp: std.AutoHashMapUnmanaged(@import("scratch.zig").Key, void),
 };
 
-pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage, locks: *manifest.Locks, explain: bool, ctx: pressure.Context) !Plan {
+pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, snapshot: *const manifest.Snapshot, usage: *const Usage, locks: *manifest.Locks, explain: bool, ctx: pressure.Context) !Plan {
     var tracked: u64 = 0;
-    const snapshot = try manifest.Snapshot.read(app, cache, locks);
     if (explain and snapshot.unfinished.count() > 0) {
         try app.print("  Manifests: {d} complete, {d} empty. Protecting unfinished tasks.\n", .{
             snapshot.outputs.count(), snapshot.unfinished.count(),
         });
     }
-    const proofs = try history.proofs(app, cache, objects, &snapshot, usage, locks.apply);
+    const proofs = try history.proofs(app, cache, objects, snapshot, usage, ctx.state.now, locks.apply);
     ctx.metrics.repaired_tasks += proofs.repaired;
+    ctx.metrics.synced_tasks += proofs.synced;
     if (explain and proofs.repaired > 0) try app.print("  {s} history for {d} vanished task{s}\n", .{ if (locks.apply) "Repaired" else "Would repair", proofs.repaired, if (proofs.repaired == 1) "" else "s" });
-    try ctx.state.prepare(app, &snapshot, usage);
+    if (explain and proofs.synced > 0) try app.print("  {s} history for {d} settled task{s}\n", .{ if (locks.apply) "Synced" else "Would sync", proofs.synced, if (proofs.synced == 1) "" else "s" });
+    try ctx.state.prepare(app, snapshot, usage);
     const extra: pressure.Plan = if (locks.pressure)
-        try pressure.Plan.collect(app, ctx, cache, objects, &snapshot, locks, &proofs, usage)
+        try pressure.Plan.collect(app, ctx, cache, objects, snapshot, locks, &proofs, usage)
     else
         .{};
     var selected: std.AutoHashMapUnmanaged(Hash, void) = .empty;
@@ -115,7 +115,7 @@ pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, usage: *const Usage,
         });
     }
     std.mem.sort(Object, result.items, {}, Object.older);
-    return .{ .items = result.items, .tracked = tracked, .live_tmp = snapshot.live_tmp, .pressure = extra };
+    return .{ .items = result.items, .tracked = tracked, .pressure = extra };
 }
 
 // Counts describe the references before a sweep. Use gc --explain to see
@@ -125,8 +125,9 @@ pub fn report(app: c.App, cache: c.Dir, now: i64, keep: usize) !void {
     defer o.close(app.io);
     const snapshot = try manifest.Snapshot.forStats(app, cache);
     const traces = try @import("usage.zig").load(app, cache, now);
-    const proofs = try history.proofs(app, cache, o, &snapshot, &traces, false);
+    const proofs = try history.proofs(app, cache, o, &snapshot, &traces, now, false);
     if (proofs.repaired > 0) try app.print("  History: {d} vanished task{s} can be repaired on the next sweep.\n", .{ proofs.repaired, if (proofs.repaired == 1) "" else "s" });
+    if (proofs.synced > 0) try app.print("  History: {d} settled task{s} will sync on the next sweep.\n", .{ proofs.synced, if (proofs.synced == 1) "" else "s" });
     var referenced: u64 = 0;
     var unknown: u64 = 0;
     var retained: u64 = 0;

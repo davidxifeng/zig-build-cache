@@ -124,7 +124,7 @@ const Sweep = struct {
         });
     }
 
-    fn trimScratch(self: *Sweep, app: c.App, local: Dir, entry: *Entry, plan: *const objects.Plan) !void {
+    fn trimScratch(self: *Sweep, app: c.App, local: Dir, entry: *Entry, live_tmp: *const std.AutoHashMapUnmanaged(temp.Key, void)) !void {
         const tmp = try temp.openTmp(app, local) orelse return;
         defer tmp.close(app.io);
         // Enumerate before unlinking. Deleting while iterating can skip entries.
@@ -135,7 +135,7 @@ const Sweep = struct {
             try keys.append(app.alloc, child.name[0..16].*);
         }
         for (keys.items) |key| {
-            if (plan.live_tmp.contains(key)) {
+            if (live_tmp.contains(key)) {
                 if (self.explain) try app.print("  Keep tmp/{s}  referenced by a manifest\n", .{&key});
                 continue;
             }
@@ -188,7 +188,22 @@ const Sweep = struct {
         };
         var locks: manifest.Locks = .{ .pressure = self.needsSpace(), .apply = self.mode != .preview, .retiring = state.due() };
         defer locks.release(scratch);
-        var plan = objects.candidates(scratch, local, o, &traces, &locks, self.explain, .{
+        const snapshot = manifest.Snapshot.read(scratch, local, &locks) catch |err| {
+            switch (err) {
+                error.WouldBlock => self.metrics.locked_manifests += 1,
+                error.SourceChanged => self.metrics.changed_projects += 1,
+                error.NoManifests => self.metrics.no_manifests += 1,
+                error.IncompleteManifest => self.metrics.incomplete_manifests += 1,
+                else => self.metrics.invalid_metadata += 1,
+            }
+            if (self.mode != .automatic) try app.print("Skipped object analysis for {s} ({s})\n", .{ entry.info.label, @errorName(err) });
+            return;
+        };
+        self.trimScratch(scratch, local, entry, &snapshot.live_tmp) catch |err| {
+            if (err == error.OutOfMemory or err == error.WriteFailed or err == error.Canceled) return err;
+            if (self.explain) try app.print("  Skipped scratch cleanup ({s})\n", .{@errorName(err)});
+        };
+        var plan = objects.candidates(scratch, local, o, &snapshot, &traces, &locks, self.explain, .{
             .dir = dir,
             .key = entry.key,
             .label = entry.info.label,
@@ -200,8 +215,6 @@ const Sweep = struct {
             switch (err) {
                 error.WouldBlock => self.metrics.locked_manifests += 1,
                 error.SourceChanged => self.metrics.changed_projects += 1,
-                error.NoManifests => self.metrics.no_manifests += 1,
-                error.IncompleteManifest => self.metrics.incomplete_manifests += 1,
                 else => {
                     self.metrics.invalid_metadata += 1;
                     switch (err) {
@@ -214,10 +227,6 @@ const Sweep = struct {
             }
             if (self.mode != .automatic) try app.print("Skipped object analysis for {s} ({s})\n", .{ entry.info.label, @errorName(err) });
             return;
-        };
-        self.trimScratch(scratch, local, entry, &plan) catch |err| {
-            if (err == error.OutOfMemory or err == error.WriteFailed or err == error.Canceled) return err;
-            if (self.explain) try app.print("  Skipped scratch cleanup ({s})\n", .{@errorName(err)});
         };
         if (self.explain and traces.peak > 0) try app.print("  Tracked on disk: {d:.2} MiB\n", .{c.sizeMiB(plan.tracked)});
         for (plan.items) |obj| {

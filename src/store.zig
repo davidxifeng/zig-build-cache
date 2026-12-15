@@ -16,9 +16,14 @@ pub fn project(app: c.App, args: []const Str) !Str {
     const cwd = Dir.cwd();
     for (args, 0..) |arg, i| {
         if (c.eq(arg, "--")) break;
-        if (c.eq(arg, "--build-file") and i + 1 < args.len) {
-            return cwd.realPathFileAlloc(app.io, path.dirname(args[i + 1]) orelse ".", app.alloc);
-        }
+        const file = if (c.eq(arg, "--build-file") and i + 1 < args.len)
+            args[i + 1]
+        else if (std.mem.cutPrefix(u8, arg, "--build-file=")) |val|
+            val
+        else
+            continue;
+        if (file.len == 0) continue;
+        return cwd.realPathFileAlloc(app.io, path.dirname(file) orelse ".", app.alloc);
     }
     return findProject(app, try std.process.currentPathAlloc(app.io, app.alloc));
 }

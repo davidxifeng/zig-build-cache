@@ -103,7 +103,7 @@ fn exchange(app: c.App, client: std.zig.Client, name: ?c.Str, outputs: *Outputs)
     }
 }
 
-pub fn run(app: c.App, env: *std.process.Environ.Map, lease: c.Dir, args: []const c.Str, outputs: *Outputs) !std.process.Child.Term {
+pub fn run(app: c.App, env: *std.process.Environ.Map, args: []const c.Str, outputs: *Outputs) !std.process.Child.Term {
     var argv: std.ArrayList(c.Str) = .empty;
     try argv.appendSlice(app.alloc, &.{ app.zig, "build", "--listen=-" });
     var name: ?c.Str = null;
@@ -117,7 +117,6 @@ pub fn run(app: c.App, env: *std.process.Environ.Map, lease: c.Dir, args: []cons
     var child = try std.process.spawn(app.io, .{
         .argv = argv.items,
         .environ_map = env,
-        .inherit_dirs = &.{lease},
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .inherit,

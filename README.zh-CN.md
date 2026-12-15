@@ -2,7 +2,7 @@
 
 [English](README.md) · [MIT 许可证](LICENSE)
 
-多个 Zig 项目共用一份磁盘预算。使用 `zig-cache build` 构建，工具会将本地缓存集中管理，定期回收旧产物。安装目录仍由 Zig 控制，默认是 `zig-out`。
+多个 Zig 项目共用一份磁盘预算。可以直接运行 `zig-cache build`，也可以[全局启用托管缓存](#全局启用托管缓存)后继续用 `zig build`。工具集中管理本地缓存，定期回收旧产物。安装目录仍由 Zig 控制，默认是 `zig-out`。
 
 单个 Zig 原生可执行文件，无后台服务。已在 Apple Silicon 和 Zig 0.17.1 上测试，CI 另包含 Linux。
 
@@ -17,7 +17,7 @@ brew install davidxifeng/tap/zig-cache
 zig-cache doctor
 ```
 
-Homebrew 负责安装 Zig 依赖并管理 `zig-cache`。安装过程不修改 shell、项目或缓存。更新用 `brew upgrade davidxifeng/tap/zig-cache`，卸载用 `brew uninstall zig-cache`。卸载后缓存仍会保留。
+Homebrew 负责安装 Zig 依赖并管理 `zig-cache`。安装过程不修改 shell、项目或缓存。更新用 `brew upgrade davidxifeng/tap/zig-cache`。卸载时先移除已启用的全局入口，再运行 `brew uninstall zig-cache`。卸载后缓存仍会保留。
 
 用 `type -a zig-cache` 检查旧副本。项目脚本可调用 `$(brew --prefix)/bin/zig-cache`，也可以将原有入口指向这个稳定路径。不要固定到带版本号的 Cellar 目录。使用 `mise` 时，在项目中用 `mise exec -- zig-cache doctor .` 确认实际版本和缓存路径。
 
@@ -49,7 +49,27 @@ zig-cache gc --explain  # 预览并解释原因
 zig-cache gc --apply  # 立即按同一策略执行回收
 ```
 
-### 继续使用 `zig build`
+### 全局启用托管缓存
+
+想让终端、脚本和编辑器里的 `zig build` 都走托管缓存，可以为当前用户安装一个名为 `zig` 的启动脚本。先确认 `zig` 和 `zig-cache` 都在 PATH 中。在没有项目级工具链覆盖的目录运行一次即可。以下命令从本仓库根目录执行，兼容已安装的 `zig-cache 0.17.0`。
+
+```sh
+scripts/zig-cache-shim install
+scripts/zig-cache-shim status
+type -a zig
+zig build
+zig-cache stats
+```
+
+默认写入 `~/.local/bin/zig`。该目录须排在原生 Zig 之前。也可以给安装、检查和卸载命令加上同一个 `--dir "$HOME/.bin"`，选择 PATH 中已有的目录。若提示 `Inactive`，请检查 PATH 顺序。旧终端可能需要执行 `rehash`（Zsh）或 `hash -r`（Bash）。如果安装包自带 `zig-cache-shim`，可以直接用这个命令代替 `scripts/zig-cache-shim`。
+
+脚本记录安装时两个可执行文件的绝对路径，保留 Homebrew 的稳定链接。每次调用都将参数交给 `zig-cache zig`，并用 `ZCACHE_ZIG` 指定真实编译器，避免递归。可以显式设置 `ZCACHE_ZIG` 选择其他编译器。构建、测试和运行命令使用现有托管规则，`--cache-dir` 和 `ZIG_LOCAL_CACHE_DIR` 仍然优先。`zig init`、`zig fmt`、`zig version` 等由 Zig 处理。
+
+安装器不会覆盖已有的编译器或符号链接，也不改 shell 配置、项目和旧缓存。写死编译器路径的工具、优先级更高的别名或项目工具链仍用原来的入口。编辑器若不继承此 PATH，可把全局 Zig 路径设为脚本的绝对路径。临时绕过时使用 `status` 显示的编译器路径，例如 `/opt/homebrew/bin/zig build`。
+
+卸载 `zig-cache` 或更换安装路径前，先运行 `scripts/zig-cache-shim uninstall` 移除入口。原生 Zig 随即重新由 PATH 选中。缓存保留。
+
+### 只在当前终端使用 `zig build`
 
 在当前终端选择对应的命令。只想查看将要执行的脚本时，可先运行 `zig-cache init zsh` 或 `zig-cache init bash`。
 
@@ -64,7 +84,7 @@ zig-cache stats
 
 这会在当前 shell 中定义一个 `zig` 函数，其他终端、编辑器和独立运行的脚本不受影响。函数按原样传递参数，`zig init`、`zig fmt` 和 `zig version` 等命令仍交给编译器。已有同名别名或函数时会提示并保留原设置。若此前使用本项目推荐的别名，可以先执行 `unalias zig`。
 
-用 `command zig build` 临时绕过函数。用 `unset -f zig` 移除本次添加的函数。想长期启用，可将对应的 `eval` 命令放到 `~/.zshrc` 或 `~/.bashrc` 设置 PATH 的位置之后。工具不会修改这些文件。请保留可执行文件名 `zig-cache`，确保 PATH 中的 `zig` 指向编译器。
+用 `command zig build` 临时绕过函数。用 `unset -f zig` 移除本次添加的函数。想长期启用，可将对应的 `eval` 命令放到 `~/.zshrc` 或 `~/.bashrc` 设置 PATH 的位置之后。工具不会修改这些文件。已经安装上面的全局入口时无需再定义函数，`command zig` 仍会走 PATH 中的入口。
 
 **默认保留旧缓存。** 未执行接管时，首次托管构建要重新生成本地缓存，短期占用可能升高。常规回收不会处理项目里的 `.zig-cache`、Zig 全局缓存、下载的依赖或 `zig-out`。使用 `std.testing.tmpDir` 的测试仍可能留下空的 `.zig-cache/tmp`。
 
@@ -256,6 +276,8 @@ zig-cache gc --explain
 
 0.17.0 的 `metrics` 分别统计缺少对象目录（`no_objects`）、清单缺失（`missing_manifests`）、历史与当前产物不一致（`history_out_of_date`）、索引读取错误和版本不匹配。另有 `repaired_tasks`、`expired_temp_projects` 和 `dylib_bytes` 记录历史修复数、过期临时项目数和动态库回收量。旧日志仍可读取。
 
+0.18.0 在 `metrics` 中新增 `synced_tasks` 记录回收时同步推进的已定稿清单数，并在凭据身份校验中忽略仅刷新 `ctime` 的系统元数据变动。
+
 ```sh
 export ZCACHE_MAX_MIB=2048          # 多个项目共用 2 GiB 软预算
 export ZCACHE_MIN_FREE_MIB=4096     # 可选，尝试预留 4 GiB 磁盘空间
@@ -270,10 +292,10 @@ ZCACHE_AUTO_GC=off zig-cache build     # 本次只构建并记录历史
 - 工具为托管构建设置 `ZIG_LOCAL_CACHE_DIR`，支持 `build`、`test`、`run`、`build-exe`、`build-lib`、`build-obj` 和 `test-obj`。已指定 `--cache-dir` 或 `ZIG_LOCAL_CACHE_DIR` 时直接调用原编译器。`--` 后的应用参数原样传递。
 - 成功构建后，能取得项目独占锁的进程用 `std.Build.Cache` 直接读取 `h/` 下的二进制清单，按输入哈希记录产物变化。历史文件 `local/.zig-cache-history-v1` 使用校验和与原子替换。缓存命中不会增加代数，回收时无需调用 `zig cache-cat`。
 - 常规代际回收默认保护每个输入哈希的当前产物。只有确认同一输入已映射到另一个实际存在的产物，才考虑删除 `o/` 下的旧产物目录。保留当前引用、生成的依赖和没有替代记录的对象。只处理全部为普通文件的扁平目录。显式设置 `ZCACHE_KEEP_GENERATIONS=2` 可让常规回收额外保护上一代。
-- 对象回收要求 Zig 版本与编译本工具时一致。清单缺失时，GC 会检查任务的输入键、当前产物和全部历史产物。只有相关目录均已消失、没有清单引用、未完成任务保护或有效追踪记录时，才在项目独占锁内原子更新历史。修复本身只移除失效索引行。`stats` 和 `gc --explain` 只预览。若还有关联产物、清单损坏、清单全部为空、锁冲突或历史不一致，则跳过该项目的对象回收。
+- 对象回收要求 Zig 版本与编译本工具时一致。在项目独占锁内，即使后续步骤失败，只要已定稿清单的产物仍在磁盘上，GC 也能同步更新历史；当某条历史任务的产物目录均已消失且没有未完成任务保护或有效追踪记录时，GC 会原子移除失效索引行。`stats` 和 `gc --explain` 只预览不落盘。若缺失清单仍有关联产物、清单损坏、清单全部为空、锁冲突，或新替代产物缺失而旧产物仍在磁盘上，则跳过该项目的对象回收；只要清单快照读取成功，`tmp/` 临时对象清理仍会独立执行。
 - **单纯超过 `ZCACHE_MAX_MIB` 不会整项删除仍存在的项目缓存。** 旧产物从观察到被替代时起通常有 2 小时宽限期。超过预算或磁盘预留不足时，即使项目刚用过也可以提前回收。达到两项目标后停止提前回收。
 - 整个项目闲置满 7 天后回收托管的 `local/`，保留小型身份文件。可选的[磁盘预留](#为磁盘预留空间)也可能提前触发整项回收。
-- 已消失的临时项目有单独的规则。超出预算或磁盘预留不足，且闲置满一小时后，GC 可以回收此类项目的整个托管 `local/`。工具只识别 `/tmp`、`/private/tmp` 或解析后的 `TMPDIR` 直属的常见随机目录名，如 `tmpabcdefgh` 和 `tmp.Abc12345`。独占锁内会再次确认随机父目录本身已消失。子项目消失而父目录仍在、父目录是链接、路径不可访问或有近期追踪记录时都保留。
+- 已消失的临时项目有单独的规则。超出预算或磁盘预留不足，且闲置满一小时后，GC 可以回收此类项目的整个托管 `local/`。工具识别 `/tmp`、`/private/tmp`、macOS `/private/var/folders/.../T` 或解析后的 `TMPDIR` 直属的常见随机目录名，如 `tmpabcdefgh`、`tmp.Abc12345` 和 `<前缀>.Abc12345`。独占锁内会再次确认随机父目录本身已消失。子项目消失而父目录仍在、父目录是链接、路径不可访问或有近期追踪记录时都保留。
 - 构建持有共享锁。回收跳过忙碌项目，在独占锁内重新确认最后使用时间。统计采用文件逻辑大小，实际释放的磁盘块可能不同。活跃项目、忙碌项目和仍被引用的产物可能使总量超过**软上限**。
 
 `inspect` 会递归查找项目内的缓存，跳过符号链接、其他隐藏目录、`target`、`zig-out`、`zig-pkg` 和 `node_modules`。清单完整时统计未引用的扁平对象目录。实际回收还需要历史证据，且仅处理工具登记的缓存。
@@ -284,9 +306,9 @@ ZCACHE_AUTO_GC=off zig-cache build     # 本次只构建并记录历史
 
 - 测试程序支持 `test`、`test-*` 和 `*-test`，例如 `test-pkg-core`。只有一份运行清单使用旧程序、程序是首个输入、运行结果没有非空产物和下游依赖时，才可以让旧运行记录失效。附加的生成文件或绝对路径文件会保留。存在多个使用方或另一项测试程序输入时会跳过回收。
 - 对独立项目，已被替代且超出保留代数的编译产物，可以连同唯一的 macOS `strip` 结果一起回收。该步骤只能有一个输入，输出必须是体积更小、同名、架构和 UUID 都一致的 Mach-O 可执行文件，且没有下游依赖。回收时会同时锁住原版、精简版和当前编译产物。
-- 生成依赖改变时，即使产物同名，输入哈希也可能不同。从 0.17.0 起，独立项目中已确认 Zig 源码变化的 macOS 编译任务，可跨输入哈希回收完整 `strip` 链或动态库与配套的 `*_zcu.o`。同名、同架构的较新产物必须通过验证，并保留最近 `ZCACHE_KEEP_GENERATIONS` 份。动态库还要求安装名一致。工具同时锁住待回收产物和较新产物，跳过额外文件、多重引用和未知格式。
+- 生成依赖改变时，即使产物同名，输入哈希也可能不同。从 0.17.0 起，独立项目中已确认项目源码变化的 Apple Mach-O 编译任务，可跨输入哈希回收完整 `strip` 链或动态库与配套的 `*_zcu.o`。同名、同架构且同平台的较新产物必须通过验证，并保留最近 `ZCACHE_KEEP_GENERATIONS` 份。动态库还要求安装名一致。工具同时锁住待回收产物和较新产物，跳过额外文件、多重引用和未知格式。
 - 编译成功后，后续步骤失败可能留下没有历史记录的产物。对独立且未经接管的项目，只有可执行文件与匹配的 `*_zcu.o` 这一对文件可以进入观察。回收器要求没有清单引用或追踪记录，且至少有 `ZCACHE_KEEP_GENERATIONS` 份更新的同名编译产物可供核实。首次记录后至少等待 2 小时，在后续有空间压力的实际扫描中再次核实文件身份、引用和锁。文件变化后重新计时。`gc --explain` 只预览，不会开始或推进观察。
-- 对独立项目，工具使用 Zig 的摘要算法核对 `src/` 下不超过 8 MiB 的普通 `.zig` 源文件。若源码已变且已有足够多更新的同名产物，可以逐步淘汰旧任务。先处理历史版本，后续回收才会使其最后一份清单失效。按文件修改时间保护最近 `ZCACHE_KEEP_GENERATIONS` 份同名编译产物。
+- 对独立项目，工具使用 Zig 的摘要算法核对仓库内不超过 8 MiB 的普通源文件（已删除的源文件也视为过期）。若源码已变且已有足够多更新的同名产物（含静态库、目标文件和 WebAssembly 模块），可以逐步淘汰旧任务。先处理历史版本，后续回收才会使其最后一份清单失效。按文件修改时间保护最近 `ZCACHE_KEEP_GENERATIONS` 份同名编译产物。
 - 对有有效接管记录的独立项目，只有接管前就存在、能验证格式的可执行文件和匹配的 `*_zcu.o` 组合，且存在更新的同名产物，才允许在缺少替代历史时回收。共享 worktree 不使用源码核对和接管例外。
 
 这一步独占锁定清单，跳过有追踪记录、未完成任务保护、文件锁冲突或未知文件布局的对象。需要失效的清单会先原地清空并同步，再移除经验证的文件。下次需要旧版本时 Zig 会重新构建。中断可能留下部分已完成的回收。目标仍为软上限。

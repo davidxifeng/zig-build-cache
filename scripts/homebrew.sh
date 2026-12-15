@@ -18,7 +18,7 @@ version=$("$binary" --version | awk '{print $2}')
 grep -Fq ".version = \"$version\"" build.zig.zon
 name="zig-cache-$version-universal-macos"
 mkdir -p dist "$stage/$name"
-cp "$binary" README.md README.zh-CN.md LICENSE "$stage/$name/"
+cp "$binary" scripts/zig-cache-shim README.md README.zh-CN.md LICENSE "$stage/$name/"
 COPYFILE_DISABLE=1 tar -C "$stage" -czf "dist/$name.tar.gz" "$name"
 cd dist
 shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
@@ -36,12 +36,13 @@ class ZigCache < Formula
   depends_on "zig"
 
   def install
-    bin.install "zig-cache"
+    bin.install "zig-cache", "zig-cache-shim"
   end
 
   test do
     ENV["ZCACHE_HOME"] = (testpath/"managed").to_s
     assert_equal "zig-cache #{version}", shell_output("#{bin}/zig-cache --version").strip
+    assert_match "zig-cache-shim install", shell_output("#{bin}/zig-cache-shim --help")
     assert_match "Build route: managed.", shell_output("#{bin}/zig-cache doctor .")
     refute_predicate testpath/"managed", :exist?
   end

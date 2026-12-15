@@ -16,23 +16,39 @@ const Hash = manifest.Hash;
 const Set = std.AutoHashMapUnmanaged(Hash, void);
 const Map = std.AutoHashMapUnmanaged(Hash, Hash);
 
-// Only read bounded, ordinary Zig sources below this checkout. Every component
-// is opened relative to the previous directory without following links.
-fn sourceDigest(app: c.App, parent: c.Dir, path: c.Str) !Cache.BinDigest {
+const SourceState = union(enum) { unknown, missing, digest: Cache.BinDigest };
+
+// Only read bounded, ordinary project sources below this checkout. Every
+// component is opened relative to the previous directory without following links.
+fn sourceDigest(app: c.App, parent: c.Dir, path: c.Str) !SourceState {
     var dir = parent;
     defer if (dir.handle != parent.handle) dir.close(app.io);
     var parts = std.mem.splitScalar(u8, path, '/');
-    while (parts.next()) |part| {
-        if (part.len == 0 or c.eq(part, "..") or c.eq(part, ".")) return error.InvalidPath;
+    var depth: usize = 0;
+    while (parts.next()) |part| : (depth += 1) {
+        if (part.len == 0 or c.eq(part, "..") or c.eq(part, ".")) return .unknown;
+        if (depth == 0 and (c.eq(part, ".zig-cache") or c.eq(part, "zig-out"))) return .unknown;
         if (parts.peek() != null) {
-            const next = try dir.openDir(app.io, part, c.open_options);
+            const next = dir.openDir(app.io, part, c.open_options) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => return .missing,
+                error.Canceled => return err,
+                else => return .unknown,
+            };
             if (dir.handle != parent.handle) dir.close(app.io);
             dir = next;
             continue;
         }
-        const st = try dir.statFile(app.io, part, .{ .follow_symlinks = false });
-        if (st.kind != .file or st.size > 8 * c.mib) return error.UnknownSource;
-        const file = try dir.openFile(app.io, part, .{ .follow_symlinks = false });
+        const st = dir.statFile(app.io, part, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return .missing,
+            error.Canceled => return err,
+            else => return .unknown,
+        };
+        if (st.kind != .file or st.size > 8 * c.mib) return .unknown;
+        const file = dir.openFile(app.io, part, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return .missing,
+            error.Canceled => return err,
+            else => return .unknown,
+        };
         defer file.close(app.io);
         var hasher = Cache.hasher_init;
         var buf: [16384]u8 = undefined;
@@ -46,9 +62,9 @@ fn sourceDigest(app: c.App, parent: c.Dir, path: c.Str) !Cache.BinDigest {
         if (pos != st.size or !c.sameStat(st, try file.stat(app.io))) return error.SourceChanged;
         var digest: Cache.BinDigest = undefined;
         hasher.final(&digest);
-        return digest;
+        return .{ .digest = digest };
     }
-    return error.InvalidPath;
+    return .unknown;
 }
 
 const Consumer = struct {
@@ -72,22 +88,32 @@ fn isTest(name: c.Str) bool {
 }
 
 const Graph = struct {
+    label: c.Str = "",
     owners: Map = .empty,
     stale: Set = .empty,
     veto: Set = .empty,
     runs: std.AutoHashMapUnmanaged(Hash, Consumer) = .empty,
-    sources: std.StringHashMapUnmanaged(?Cache.BinDigest) = .empty,
+    sources: std.StringHashMapUnmanaged(SourceState) = .empty,
 
     fn changed(self: *Graph, app: c.App, project: c.Dir, path: c.Str, file: *const Cache.Manifest.File) !bool {
-        if (file.flags.prefix != 4 or file.flags.is_directory or file.flags.metadata_only or
-            !std.mem.startsWith(u8, path, "src/") or !std.mem.endsWith(u8, path, ".zig")) return false;
-        const slot = try self.sources.getOrPut(app.alloc, path);
+        if (file.flags.is_directory or file.flags.metadata_only) return false;
+        const rel: c.Str = if (file.flags.prefix == 4)
+            path
+        else if (file.flags.prefix == 0 and self.label.len > 1 and
+            std.mem.startsWith(u8, path, self.label) and path.len > self.label.len and path[self.label.len] == '/')
+            path[self.label.len + 1 ..]
+        else
+            return false;
+        const slot = try self.sources.getOrPut(app.alloc, rel);
         if (!slot.found_existing) {
-            slot.key_ptr.* = try app.alloc.dupe(u8, path);
-            slot.value_ptr.* = sourceDigest(app, project, path) catch null;
+            slot.key_ptr.* = try app.alloc.dupe(u8, rel);
+            slot.value_ptr.* = try sourceDigest(app, project, rel);
         }
-        const digest = slot.value_ptr.* orelse return false;
-        return !c.eq(&digest, &file.digest);
+        return switch (slot.value_ptr.*) {
+            .unknown => false,
+            .missing => true,
+            .digest => |digest| !c.eq(&digest, &file.digest),
+        };
     }
 
     // A run can declare other file inputs after its test executable. Accept
@@ -182,11 +208,15 @@ test "leaf test runs accept regular file inputs and reject ambiguous dependencie
     try expect(!Graph.extraInput(flags, "/project/fixture.json"));
 }
 
-fn adoptionTime(app: c.App, dir: c.Dir, local: c.Dir, key: Hash, label: c.Str) !?i128 {
-    const origin = try index.read(app, dir, store.origin) orelse return null;
-    const expected = try std.fmt.allocPrint(app.alloc, "{s}\n{s}\n{d}", .{ &key, &store.keyFor(label), (try local.stat(app.io)).inode });
-    if (!c.eq(origin, expected)) return error.InvalidOrigin;
-    return (try dir.statFile(app.io, store.origin, .{ .follow_symlinks = false })).mtime.nanoseconds;
+const Adoption = union(enum) { none, invalid, at: i128 };
+
+fn adoptionState(app: c.App, dir: c.Dir, local: c.Dir, key: Hash, label: c.Str) Adoption {
+    const origin = (index.read(app, dir, store.origin) catch return .invalid) orelse return .none;
+    const local_st = local.stat(app.io) catch return .invalid;
+    const expected = std.fmt.allocPrint(app.alloc, "{s}\n{s}\n{d}", .{ &key, &store.keyFor(label), local_st.inode }) catch return .invalid;
+    if (!c.eq(origin, expected)) return .invalid;
+    const st = dir.statFile(app.io, store.origin, .{ .follow_symlinks = false }) catch return .invalid;
+    return .{ .at = st.mtime.nanoseconds };
 }
 
 fn emptyLeaf(app: c.App, o: c.Dir, output: Hash) bool {
@@ -249,22 +279,31 @@ const Product = struct {
     name: c.Str,
     time: i128,
     library: bool = false,
+    executable: bool = false,
 
     fn identify(payload: *const Payload) ?Product {
         var library = false;
+        var executable = false;
         var name: ?c.Str = null;
         var latest: i128 = 0;
         for (payload.parts[0..payload.len]) |part| {
             latest = @max(latest, part.stat.mtime.nanoseconds);
-            if (part.kind == .dylib) {
-                library = true;
-                name = part.name;
+            switch (part.kind) {
+                .dylib => {
+                    library = true;
+                    name = part.name;
+                },
+                .executable => {
+                    executable = true;
+                    name = part.name;
+                },
+                .archive, .wasm => name = part.name,
+                .object => if (payload.len == 1) {
+                    name = std.mem.cutSuffix(u8, part.name, "_zcu.o") orelse part.name;
+                },
             }
-            if (part.kind == .executable) name = part.name;
-            if (payload.len == 1 and part.kind == .object)
-                name = std.mem.cutSuffix(u8, part.name, "_zcu.o");
         }
-        return .{ .name = name orelse return null, .time = latest, .library = library };
+        return .{ .name = name orelse return null, .time = latest, .library = library, .executable = executable };
     }
 };
 
@@ -286,8 +325,8 @@ pub const Plan = struct {
         const plain = std.fs.path.isAbsolute(ctx.label);
         const project: ?c.Dir = if (plain) c.Dir.cwd().openDir(app.io, ctx.label, c.open_options) catch null else null;
         defer if (project) |p| p.close(app.io);
-        const adopted = if (project != null) adoptionTime(app, ctx.dir, local, ctx.key, ctx.label) catch 0 else null;
-        var graph: Graph = .{};
+        const adopted: Adoption = if (project != null) adoptionState(app, ctx.dir, local, ctx.key, ctx.label) else .none;
+        var graph: Graph = .{ .label = if (plain) std.mem.trimEnd(u8, ctx.label, "/") else "" };
         try graph.read(app, project, snap, locks);
         var times: std.StringHashMapUnmanaged(std.ArrayList(i128)) = .empty;
         var pairs: std.StringHashMapUnmanaged(std.ArrayList(Pair)) = .empty;
@@ -323,7 +362,7 @@ pub const Plan = struct {
                 const slot = try times.getOrPut(a, product.name);
                 if (!slot.found_existing) slot.value_ptr.* = .empty;
                 try slot.value_ptr.append(a, product.time);
-                if (payload.len == 2) {
+                if (payload.len == 2 and product.executable) {
                     const pair = try pairs.getOrPut(a, product.name);
                     if (!pair.found_existing) pair.value_ptr.* = .empty;
                     try pair.value_ptr.append(a, .{ .time = product.time, .output = .from(&payload) });
@@ -390,10 +429,14 @@ pub const Plan = struct {
                 if (product.library) break :blk .changed_dylib;
                 break :blk .changed_source;
             } else blk: {
-                if (payload.len != 2 or project == null) continue;
-                if (adopted) |time| {
-                    if (product.time >= time) continue;
-                    break :blk .adopted_output;
+                if (payload.len != 2 or !product.executable or project == null) continue;
+                switch (adopted) {
+                    .invalid => continue,
+                    .at => |time| {
+                        if (product.time >= time) continue;
+                        break :blk .adopted_output;
+                    },
+                    .none => {},
                 }
                 if (run != null or snap.live.contains(hash)) continue;
                 break :blk .orphan;

@@ -25,10 +25,9 @@ fn parse(text: c.Str) !u64 {
     while (fields.next()) |field| {
         if (std.mem.endsWith(u8, field, "%") and nums[0] != null and nums[1] != null and nums[2] != null) {
             const total = nums[0].?;
-            const used = nums[1].?;
             const available = nums[2].?;
             _ = std.fmt.parseUnsigned(u64, field[0 .. field.len - 1], 10) catch return error.InvalidDiskReport;
-            if (result != null or total == 0 or used > total or available > total or fields.peek() == null)
+            if (result != null or total == 0 or fields.peek() == null)
                 return error.InvalidDiskReport;
             result = try std.math.mul(u64, available, 1024);
         }

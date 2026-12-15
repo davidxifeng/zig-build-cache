@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [MIT](LICENSE)
 
-Keep Zig's local build caches under one disk budget. Run `zig-cache build` in any project. The wrapper gives Zig a private cache, leaves installed files in `zig-out`, and periodically removes old build products after successful builds.
+Keep Zig's local build caches under one disk budget. Run `zig-cache build` in any project or [set up ordinary `zig build` across projects](#use-ordinary-zig-build-across-projects). The wrapper gives Zig a private cache, leaves installed files in `zig-out`, and periodically removes old build products after successful builds.
 
 One native executable. No daemon, shell edits, or replacement compiler. Built and tested on Apple Silicon with Zig 0.17.1. Linux is also a CI target.
 
@@ -17,7 +17,7 @@ brew install davidxifeng/tap/zig-cache
 zig-cache doctor
 ```
 
-Homebrew installs Zig as a dependency and manages the wrapper. Installation leaves shell profiles, projects and caches untouched. Use `brew upgrade davidxifeng/tap/zig-cache` to update and `brew uninstall zig-cache` to uninstall. Caches survive uninstall.
+Homebrew installs Zig as a dependency and manages the wrapper. Installation leaves shell profiles, projects and caches untouched. Use `brew upgrade davidxifeng/tap/zig-cache` to update. Remove any PATH shim you installed before running `brew uninstall zig-cache`. Caches survive uninstall.
 
 Check `type -a zig-cache` for older copies. Project shims can call or link to the stable `$(brew --prefix)/bin/zig-cache` path. Avoid versioned Cellar paths. For a mise project verify the effective version and paths with `mise exec -- zig-cache doctor .`.
 
@@ -49,7 +49,27 @@ zig-cache gc --explain  # preview with reasons
 zig-cache gc --apply    # run the policy now
 ```
 
-### Keep using `zig build`
+### Use ordinary `zig build` across projects
+
+Install a per-user `zig` command once for terminals, scripts and editors that share your PATH. Start with both `zig` and `zig-cache` on PATH, outside any project-specific toolchain overrides. From this checkout, the helper also works with an existing installation of zig-cache 0.17.0.
+
+```sh
+scripts/zig-cache-shim install
+scripts/zig-cache-shim status
+type -a zig
+zig build
+zig-cache stats
+```
+
+The default destination is `~/.local/bin/zig`. Its directory must precede the compiler on PATH. To use another directory already on PATH, add the same `--dir "$HOME/.bin"` to install, status and uninstall. If the helper reports `Inactive`, check PATH order. Open terminals may need `rehash` (Zsh) or `hash -r` (Bash). If your package includes `zig-cache-shim`, use it directly in place of `scripts/zig-cache-shim`.
+
+The shim saves both absolute executable paths at installation, keeping stable Homebrew symlinks intact. It forwards arguments to `zig-cache zig` and sets `ZCACHE_ZIG` to the compiler to avoid recursion. An explicit `ZCACHE_ZIG` can select a different compiler. Builds, tests and runs follow the usual cache policy, including explicit `--cache-dir` and `ZIG_LOCAL_CACHE_DIR` overrides. Zig still handles `zig init`, `zig fmt` and `zig version`.
+
+The installer leaves existing compilers, symlinks, shell profiles, projects and caches alone. Absolute compiler paths, aliases and project toolchains earlier on PATH still take precedence. For editors with a separate PATH, set the editor's global Zig executable to the shim's absolute path. To bypass it once, use the compiler path printed by `status`, for example `/opt/homebrew/bin/zig build`.
+
+Run `scripts/zig-cache-shim uninstall` before removing zig-cache or changing executable paths. This removes the shim and leaves the compiler and caches in place.
+
+### Use `zig build` in one shell
 
 Choose the command for your current shell. Run `zig-cache init zsh` or `zig-cache init bash` on its own first to review the generated script.
 
@@ -64,7 +84,7 @@ zig-cache stats
 
 This defines a `zig` function in the current shell. Other terminals, editors and standalone scripts are unaffected. The function forwards arguments unchanged. Commands like `zig init`, `zig fmt` and `zig version` go straight to the compiler. If a `zig` alias or function already exists, the script prints a notice and keeps it. To switch from the previous alias, run `unalias zig` first.
 
-Use `command zig build` to bypass the function once or `unset -f zig` to remove the function you added. For future sessions, put the matching `eval` line in `~/.zshrc` or `~/.bashrc` after setting PATH. The tool leaves those files untouched. Keep the executable named `zig-cache` so that `zig` on PATH resolves to the compiler.
+Use `command zig build` to bypass the function once or `unset -f zig` to remove the function you added. For future sessions, put the matching `eval` line in `~/.zshrc` or `~/.bashrc` after setting PATH. The tool leaves those files untouched. If you installed the PATH shim above, you can skip the shell function. `command zig` still uses the shim in that case.
 
 **Existing caches stay in place by default.** Without adoption, your first managed build starts with a fresh local cache and can temporarily use more space. Inspection and managed GC leave the project's existing `.zig-cache`, Zig's global cache, package sources and installed outputs untouched. Tests using `std.testing.tmpDir` can still create an empty `.zig-cache/tmp`.
 
@@ -256,6 +276,8 @@ As of 0.16.0, `zig-cache stats` shows elapsed time and bytes reclaimed by catego
 
 In 0.17.0, `metrics` distinguishes missing object directories (`no_objects`), missing task manifests (`missing_manifests`), inconsistent outputs (`history_out_of_date`), unreadable indexes and compiler mismatches. It also reports `repaired_tasks`, `expired_temp_projects` and `dylib_bytes`. Older log entries remain readable.
 
+In 0.18.0, `metrics` adds `synced_tasks` for finalized manifests whose outputs are synced into history during GC, and receipt identities ignore `ctime`-only metadata refreshes.
+
 ```sh
 export ZCACHE_MAX_MIB=2048           # 2 GiB shared soft budget
 export ZCACHE_MIN_FREE_MIB=4096      # optionally target 4 GiB of free space
@@ -270,10 +292,10 @@ ZCACHE_AUTO_GC=off zig-cache build     # build and record history only
 - The wrapper sets [Zig's local cache directory](https://ziglang.org/documentation/master/build.html) for the child process. It handles `build`, `test`, `run`, `build-exe`, `build-lib`, `build-obj`, and `test-obj`. Explicit `--cache-dir` or `ZIG_LOCAL_CACHE_DIR` bypass management. Arguments after `--` are passed to the program.
 - After a successful build, the last builder to obtain an exclusive lock reads the binary manifests in `h/` using `std.Build.Cache`. It records each input hash and its observed output in `local/.zig-cache-history-v1` with a checksum and atomic replacement. A cache hit does not create a new generation. The tool never calls `zig cache-cat` during collection.
 - Ordinary pruning in `o/` protects the current output of each input hash by default. An older output becomes eligible only after the tool observes a replacement on disk. It preserves live references, generated inputs and unknown objects. Only flat directories containing ordinary files qualify. Set `ZCACHE_KEEP_GENERATIONS=2` to protect an extra generation during ordinary pruning.
-- Object pruning requires the exact Zig version used to build the wrapper. If a task manifest is missing, GC checks its input key and every current and historical output. It can retire the history rows under the exclusive project lock only when all those directories are absent and no manifest, unfinished task or recent trace protects the keys. The repair only updates the index atomically. `stats` and `gc --explain` preview repairs. Surviving outputs for a missing task, malformed manifests, an entirely empty manifest set, lock conflicts or inconsistent history stop object pruning for the project.
+- Object pruning requires the exact Zig version used to build the wrapper. Under the exclusive project lock, GC syncs finalized tasks whose outputs are present on disk even after a later step failed, and retires history rows whose outputs have all vanished when no unfinished task or recent trace protects the keys. `stats` and `gc --explain` preview these updates without modifying the index. Surviving outputs for a missing task, malformed manifests, an entirely empty manifest set, lock conflicts or a manifest pointing to a missing replacement while older outputs survive stop object pruning for the project. Scratch cleanup in `tmp/` still runs whenever the manifest snapshot succeeds.
 - **Exceeding `ZCACHE_MAX_MIB` alone never evicts an existing checkout as a whole.** Superseded outputs normally have a 2-hour grace period from observed replacement. When over budget or below the disk reserve, GC can reclaim them even in recently used projects. Reaching both targets ends early reclamation.
 - A managed cache idle for seven days expires as a whole, regardless of compiler version. A small identity file stays behind for reuse. A separate, optional [disk reserve](#reserve-free-disk-space) can trigger earlier eviction.
-- A vanished temporary workspace can expire after one idle hour under size or reserve pressure. GC recognizes common generated parents such as `tmpabcdefgh` and `tmp.Abc12345` directly under `/tmp`, `/private/tmp` or the resolved `TMPDIR`. GC rechecks that the generated parent itself is gone under the exclusive project lock before removing the managed `local/`. An existing parent, a dangling link, an inaccessible path or a recent trace prevents this exception.
+- A vanished temporary workspace can expire after one idle hour under size or reserve pressure. GC recognizes common generated parents such as `tmpabcdefgh`, `tmp.Abc12345` and `<prefix>.Abc12345` directly under `/tmp`, `/private/tmp`, macOS `/private/var/folders/.../T` or the resolved `TMPDIR`. GC rechecks that the generated parent itself is gone under the exclusive project lock before removing the managed `local/`. An existing parent, a dangling link, an inaccessible path or a recent trace prevents this exception.
 - Builds share a project lock. Collection skips busy projects and checks last use again under an exclusive lock. Sizes are logical file bytes. Busy caches, recently used projects, and live objects can leave the total above the **soft limit**. Reported bytes may differ from disk blocks freed.
 
 `inspect` searches recursively, skipping symlinks, other hidden directories, `target`, `zig-out`, `zig-pkg`, and `node_modules`. For complete scans it estimates flat object directories without observed references. GC also checks replacement history and only touches registered caches.
@@ -284,9 +306,9 @@ Starting with 0.13.0, if ordinary collection leaves the store over budget or bel
 
 - Test executables can be named `test`, `test-*` or `*-test`, such as `test-pkg-core`. An obsolete executable must be the first input of a single run with no nonempty outputs or downstream users. GC invalidates the run record and preserves additional generated files and absolute file inputs. Multiple consumers or an additional test input block removal.
 - In a private checkout, a superseded compiler output beyond the retention count can be collected together with its sole macOS `strip` result. The step must have one input and produce a smaller Mach-O executable with the same name, architecture and UUID, with no downstream users. GC locks both files and the current compiler output together.
-- Generated dependencies can change the input hash of a build. In 0.17.0, a private checkout can retire an entire macOS strip chain or a dynamic library and its matching `*_zcu.o` across task hashes when a Zig source changed. GC requires newer verified builds with the same name and architecture, keeps the newest `ZCACHE_KEEP_GENERATIONS` and checks the install name for dynamic libraries. It locks the newer build alongside the old one. Extra files, additional consumers and unknown formats block collection.
+- Generated dependencies can change the input hash of a build. In 0.17.0, a private checkout can retire an entire Apple Mach-O strip chain or a dynamic library and its matching `*_zcu.o` across task hashes when a project source changed. GC requires newer verified builds with the same name, architecture and platform, keeps the newest `ZCACHE_KEEP_GENERATIONS` and checks the install name for dynamic libraries. It locks the newer build alongside the old one. Extra files, additional consumers and unknown formats block collection.
 - If compilation succeeds but a later step fails, a build can leave outputs without history. In a private, non-adopted cache, only an executable paired with its matching `*_zcu.o` qualifies for observation. GC requires no manifest or trace references and at least `ZCACHE_KEEP_GENERATIONS` newer verified compiler outputs of the same name. At least 2 hours after the first observation, a later sweep under pressure must confirm the same file identities, references and locks. Changes reset the clock. Previews never create or advance observations.
-- For a private checkout, the collector compares Zig digests of regular `.zig` files up to 8 MiB under `src/`. Changed sources and enough newer builds of the same name can retire obsolete tasks. Previous generations go first. A later pass can invalidate the last manifest. The latest `ZCACHE_KEEP_GENERATIONS` same-name compiler outputs by modification time stay protected.
+- For a private checkout, the collector compares Zig digests of regular project source files up to 8 MiB (and treats removed source files as stale). Changed sources and enough newer builds of the same name (including static archives, objects and WebAssembly modules) can retire obsolete tasks. Previous generations go first. A later pass can invalidate the last manifest. The latest `ZCACHE_KEEP_GENERATIONS` same-name compiler outputs by modification time stay protected.
 - A valid adoption receipt can qualify a pre-adoption executable and its matching `*_zcu.o` without replacement history if a newer known build of the same name exists. Shared worktrees skip source comparisons and the adoption exception.
 
 This pass holds exclusive manifest locks and skips traced outputs, unfinished tasks, busy files and unknown layouts. It truncates and syncs affected manifests in place before removing verified files. Zig can rebuild an evicted version on demand. Interruption can leave a partial sweep. The budget remains a soft target.

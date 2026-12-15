@@ -1,0 +1,101 @@
+#!/bin/sh
+# Install a per-user zig command without replacing the package manager's Zig.
+set -eu
+
+usage() {
+    echo 'Usage: zig-cache-shim install|status|uninstall [--dir DIRECTORY]'
+    echo 'Default: ~/.local/bin. Put this directory before the compiler on PATH.'
+}
+die() { echo "zig-cache-shim: $*" >&2; exit 1; }
+
+action=${1:-}
+case "$action" in
+    install|status|uninstall) shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
+case $# in
+    0) dir="$HOME/.local/bin" ;;
+    2) [ "$1" = --dir ] || { usage >&2; exit 2; }; dir=$2 ;;
+    *) usage >&2; exit 2 ;;
+esac
+case "$dir" in /*) ;; *) die 'Use an absolute --dir path.' ;; esac
+target=$dir/zig
+marker='# zig-cache PATH shim v1'
+
+# Only manage our own regular files. Never follow an existing zig symlink.
+is_shim() {
+    [ -f "$1" ] && head -c 64 "$1" | LC_ALL=C grep -aFxq "$marker"
+}
+status() {
+    printf 'Installed: %s\n' "$target"
+    sed -n '3,4p;4q' "$target"
+    active=$(command -v zig || :)
+    if [ ! -x "$target" ] || [ ! "$target" -ef "$active" ]; then
+        printf 'Inactive. PATH selects %s. Put %s first on PATH.\n' "${active:-no zig}" "$dir" >&2
+        return 1
+    fi
+    "$target" version >/dev/null || die 'Shim failed to run Zig. Check the paths above.'
+    printf 'Active: %s\n' "$active"
+}
+
+if [ -L "$target" ] || [ -e "$target" ]; then
+    if [ -L "$target" ] || ! is_shim "$target"; then
+        die "Refusing to change existing $target. Choose another --dir."
+    fi
+    if [ "$action" = uninstall ]; then
+        rm "$target"
+        echo "Removed $target"
+    else
+        status
+    fi
+    exit 0
+fi
+[ "$action" = install ] || die "No shim at $target."
+
+# Preserve stable symlink paths such as /opt/homebrew/bin/zig across upgrades.
+wrapper=$(command -v zig-cache) || die 'Install zig-cache on PATH first.'
+case ${ZCACHE_ZIG:-zig} in
+    zig) compiler=$(command -v zig) || die 'Install Zig on PATH first.' ;;
+    *) compiler=$ZCACHE_ZIG ;;
+esac
+for file in "$compiler" "$wrapper"; do
+    case "$file" in
+        *'
+'*) die 'Executable paths cannot contain newlines.' ;;
+        /*) [ -f "$file" ] && [ -x "$file" ] || die "Not executable: $file" ;;
+        *) die "Expected an absolute executable path: $file" ;;
+    esac
+done
+if [ "$compiler" -ef "$wrapper" ] || is_shim "$compiler"; then
+    die 'Set ZCACHE_ZIG to the absolute path of the real Zig compiler.'
+fi
+case $("$wrapper" --version) in
+    'zig-cache '*) ;;
+    *) die "Expected zig-cache at $wrapper." ;;
+esac
+"$compiler" version >/dev/null
+
+quote() { printf '%s\n' "$1" | sed "s/'/'\\\\''/g"; }
+mkdir -p "$dir"
+tmp=$(mktemp "$dir/.zig-cache-shim.XXXXXXXX")
+trap 'rm -f "$tmp"' EXIT
+{
+    printf '#!/bin/sh\n%s\n' "$marker"
+    printf "compiler='%s'\nwrapper='%s'\n" "$(quote "$compiler")" "$(quote "$wrapper")"
+    cat <<'EOF'
+case ${ZCACHE_ZIG:-zig} in
+    zig) ZCACHE_ZIG=$compiler ;;
+esac
+if [ "$ZCACHE_ZIG" -ef "$0" ] || [ "$ZCACHE_ZIG" -ef "$wrapper" ]; then
+    echo 'zig-cache: ZCACHE_ZIG must point to the real Zig compiler' >&2
+    exit 1
+fi
+export ZCACHE_ZIG
+exec "$wrapper" zig "$@"
+EOF
+} > "$tmp"
+chmod 755 "$tmp"
+# Publish only the complete file, without overwriting a concurrent install.
+ln "$tmp" "$target"
+status

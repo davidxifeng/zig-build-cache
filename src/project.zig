@@ -99,8 +99,8 @@ pub fn report(app: c.App, version: Str, path: Str) !void {
     try app.print("Project: {s}\nExisting cache policy: {s}\n", .{ base, @tagName(policy) });
     try native.print(app, "Native cache", source);
     try managed.print(app, "Managed cache", dest);
-    if (app.env.get("ZIG_LOCAL_CACHE_DIR")) |override| {
-        try app.print("ZIG_LOCAL_CACHE_DIR is set. Managed builds are bypassed. Path: {s}\n", .{override});
+    if (@import("cache_paths.zig").hasExplicitUserLocal(app.env)) {
+        try app.print("ZIG_LOCAL_CACHE_DIR is set. Managed builds are bypassed. Path: {s}\n", .{app.env.get("ZIG_LOCAL_CACHE_DIR").?});
     } else if (managed == .busy) {
         try app.print("Managed cache busy. Retry after builds finish.\n", .{});
     } else if (routeNative(policy, managed, native)) {

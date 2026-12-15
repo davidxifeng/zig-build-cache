@@ -71,11 +71,12 @@ fn parse(line: c.Str, now: i64) !?Sample {
     const checkout = parts.next() orelse return error.InvalidUsage;
     const bytes = try std.fmt.parseUnsigned(u64, parts.next() orelse return error.InvalidUsage, 10);
     const keys = parts.rest();
-    if (time <= 0 or time > now or !c.isHash(checkout) or bytes == 0 or keys.len == 0 or keys.len % 32 != 0) return error.InvalidUsage;
-    if (now - time >= c.day) return null;
+    if (time <= 0 or time > now +| c.day or !c.isHash(checkout) or bytes == 0 or keys.len == 0 or keys.len % 32 != 0) return error.InvalidUsage;
+    const clamped = @min(time, now);
+    if (now - clamped >= c.day) return null;
     const hashes = std.mem.bytesAsSlice(Hash, keys);
     for (hashes) |*key| if (!c.isHash(key)) return error.InvalidUsage;
-    return .{ .time = time, .checkout = checkout[0..32].*, .bytes = bytes, .keys = hashes };
+    return .{ .time = clamped, .checkout = checkout[0..32].*, .bytes = bytes, .keys = hashes };
 }
 
 fn read(app: c.App, local: c.Dir) !c.Str {
