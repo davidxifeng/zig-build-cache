@@ -530,6 +530,20 @@ exit "${STATUS:-0}"
         self.assertEqual(sweep()["repaired_tasks"], 0)
         self.assertNotIn("Skipped object analysis", self.cli("gc", "--explain"))
 
+    def test_gc_can_seed_settled_tasks_without_any_recorded_history(self):
+        local = self.register("first")
+        current, = self.add_generations(local, [1100000])
+        history = local / ".zig-cache-history-v1"
+        history.unlink()
+        self.env["ZCACHE_MAX_MIB"] = "1"
+        self.assertIn("1 settled task will sync", self.cli("stats"))
+        self.assertIn("Would sync history for 1 settled task", self.cli("gc", "--explain"))
+        self.assertFalse(history.exists())
+        self.assertIn("Synced history for 1 settled task", self.cli("gc", "--apply", "--explain"))
+        self.assertIn(f"{'a' * 32} {current.name} 0", history.read_text())
+        self.assertNotIn("Would sync", self.cli("gc", "--explain"))
+        self.assertTrue(current.exists())
+
     def test_expired_temp_requires_pressure_gone_parent_and_one_hour_idle(self):
         self.env["ZCACHE_AUTO_GC"] = "off"
         with tempfile.TemporaryDirectory() as tmp:
@@ -605,6 +619,61 @@ exit "${STATUS:-0}"
         self.assertFalse(previous.exists())
         self.assertTrue(current.exists() and all(p.exists() for p in newer_pair) and recent.exists())
         self.assertNotIn("Over budget by", self.cli("stats"))
+
+    def test_busy_estimate_never_drives_eviction(self):
+        local = self.register("compiling")
+        other = self.register("other")
+        _, previous = self.add_generations(other, [100000, 200000])
+        with (local / "payload").open("wb") as f:
+            f.truncate(2 * 1024**2)
+        self.env["ZCACHE_MAX_MIB"] = "1"
+        fd = os.open(local.parent, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            stats = self.cli("stats")
+            self.assertIn(f"Busy (estimate): 2.0 MiB  {self.base / 'compiling'}", stats)
+            self.assertIn("Managed (excluding busy projects): 0.3 MiB", stats)
+            self.assertIn("Estimated total including 1 busy project: 2.3 MiB", stats)
+            self.cli("gc", "--apply")
+            self.assertTrue(previous.exists())
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            stats = self.cli("stats")
+            self.assertIn("Busy (size unavailable)", stats)
+            self.assertNotIn("Estimated total", stats)
+        finally:
+            os.close(fd)
+
+    def test_build_rechecks_budget_after_an_overlapping_probe_or_sweep(self):
+        # The nested build finishes while the outer project is still locked.
+        # Its inventory excludes the only project that exceeds the budget.
+        self.stub.write_text("""#!/bin/sh
+if [ "$1" = version ]; then echo 0.17.1; exit 0; fi
+if [ "$NESTED" = 1 ]; then
+    (cd "$OTHER" && NESTED=0 "$WRAPPER" build > /dev/null) || exit 10
+fi
+echo "$ZIG_LOCAL_CACHE_DIR"
+""")
+        self.env.update(ZCACHE_MAX_MIB="1", WRAPPER=str(BIN), OTHER=str(self.base / "other"))
+        self.register("other")
+        for seconds in (600, 3700):
+            with self.subTest(seconds=seconds):
+                name = f"outer-{seconds}"
+                local = self.register(name)
+                current, old = self.add_generations(local, [1000, 1100000])
+                sweep = self.store / ".last-gc"
+                age(sweep, seconds)
+                self.cli("build", cwd=self.base / name, NESTED="1")
+                self.assertTrue(current.exists())
+                self.assertFalse(old.exists())
+                rows = [json.loads(line) for line in sweep.read_text().splitlines()]
+                self.assertEqual(rows[-1]["removed_bytes"], 1100000)
+                if seconds == 600:
+                    self.assertTrue((self.store / ".last-budget-check").exists())
+                else:
+                    self.assertEqual(rows[-2]["busy_projects"], 1)
+                before = sweep.stat().st_mtime_ns
+                self.register(name)
+                self.assertEqual(before, sweep.stat().st_mtime_ns)
 
     def test_active_budget_preserves_current_and_stops_when_satisfied(self):
         local = self.register("example")
@@ -2119,6 +2188,75 @@ pub fn build(b: *std.Build) void {
         self.assertFalse(orphan.exists())
         self.assertTrue(alien.exists() and current.exists())
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires paired Zig test outputs")
+    def test_unrecorded_test_requires_a_stable_unique_leaf_and_newer_pair(self):
+        repo = self.base / "unrecorded"
+        repo.mkdir()
+        (repo / "build.zig").write_text("""const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const tests = b.addTest(.{ .name = "test-pkg-core", .root_module = b.createModule(.{
+        .root_source_file = b.path("main.zig"), .target = b.graph.host,
+    }) });
+    const run = b.addRunArtifact(tests);
+    run.addFileInput(b.addWriteFiles().add("fixture.bin", "data"));
+    const check = b.addSystemCommand(&.{ "/bin/test", "!", "-e", "fail" });
+    check.setCwd(b.path("."));
+    check.step.dependOn(&run.step);
+    b.getInstallStep().dependOn(&check.step);
+}
+""")
+        def build(label, status=0):
+            (repo / "main.zig").write_text(f'test "{label}" {{}}\n')
+            return self.cli("build", "--summary", "all", cwd=repo, status=status, real=True,
+                            ZCACHE_AUTO_GC="off")
+
+        (repo / "fail").touch()
+        build("before", status=1)
+        local, = self.store.glob("*/local")
+        old, = local.glob("o/*/test-pkg-core")
+        run, = [p for p in (local / "h").iterdir() if os.fsencode(old.relative_to(local)) in p.read_bytes()]
+        history = local / ".zig-cache-history-v1"
+        state = local / ".zig-cache-reclaim-v1"
+        small = dict(real=True, ZCACHE_MAX_MIB="1")
+        self.assertIn("Would sync history", self.cli("gc", "--explain", **small))
+        self.assertFalse(history.exists())
+        (repo / "fail").unlink()
+        build("after")
+        new, = set(local.glob("o/*/test-pkg-core")) - {old}
+        fixture, = local.glob("o/*/fixture.bin")
+        self.assertNotIn(old.parent.name, history.read_text())
+        self.assertNotIn("only a leaf run", self.cli("gc", "--explain", ZCACHE_KEEP_GENERATIONS="2", **small))
+        preview = self.cli("gc", "--explain", **small)
+        self.assertIn("test with only a leaf run", preview)
+        self.assertIn("Preview does not start", preview)
+        self.assertFalse(state.exists())
+        self.cli("gc", "--apply", **small)
+        self.assertIn(old.parent.name, state.read_text())
+        expire_receipts(local)
+        # Replacing the run, even with identical contents, resets the grace.
+        copy = local / "copy"
+        shutil.copy2(run, copy)
+        copy.replace(run)
+        self.assertIn("needs confirmation", self.cli("gc", "--apply", "--explain", **small))
+        expire_receipts(local)
+        original = run.read_bytes()
+        duplicate = local / "h" / ("e" * 32)
+        duplicate.write_bytes(original)
+        self.assertNotIn("confirmed test", self.cli("gc", "--explain", **small))
+        duplicate.unlink()
+        with new.open("rb") as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+            self.assertNotIn("confirmed test", self.cli("gc", "--explain", **small))
+        self.assertTrue(old.exists() and new.exists())
+        self.assertEqual(run.read_bytes(), original)
+        self.assertIn("confirmed test with only a leaf run", self.cli("gc", "--apply", "--explain", **small))
+        self.assertFalse(old.parent.exists())
+        self.assertEqual(run.read_bytes(), b"")
+        self.assertTrue(new.exists() and fixture.exists())
+        self.assertIn("run test test-pkg-core cached", build("after"))
+        build("before")
+        self.assertIn("run test test-pkg-core cached", build("before"))
+
     @unittest.skipUnless(sys.platform == "darwin", "requires a paired Zig executable")
     def test_post_compile_failure_orphan_preserves_warm_successful_build(self):
         repo = self.base / "after-link"
@@ -2216,9 +2354,12 @@ pub fn build(b: *std.Build) void {
         for file in prior.iterdir():
             age(file, DAY)
         self.cli("adopt", "--apply", cwd=repo)
-        local = self.register(repo.name)
+        local, = self.store.glob("*/local")
         (local / "data").write_bytes(bytes(1024**2))
         opts = dict(ZCACHE_MAX_MIB="1")
+        self.assertNotIn(key, self.cli("gc", "--apply", **opts))
+        self.assertFalse((local / ".zig-cache-history-v1").exists())
+        self.register(repo.name)
         receipt = local.parent / ".zig-cache-origin-v1"
         original = receipt.read_bytes()
         receipt.write_bytes(b"bad")

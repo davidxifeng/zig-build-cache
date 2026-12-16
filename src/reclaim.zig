@@ -45,6 +45,18 @@ pub fn fingerprint(payload: *const Payload) Hash {
     return finishDigest(&digest);
 }
 
+// A test retained only by its leaf run needs the same run on both
+// observations. A plain orphan receipt cannot authorize invalidating a run.
+pub fn testIdentity(pair: Hash, input: Hash, output: Hash, st: std.Io.File.Stat) Hash {
+    var digest = Digest.init(.{});
+    digest.update("test-run");
+    digest.update(&pair);
+    digest.update(&input);
+    digest.update(&output);
+    addStat(&digest, st);
+    return finishDigest(&digest);
+}
+
 pub const State = struct {
     now: i64,
     old: Marks = .empty,

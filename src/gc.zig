@@ -15,7 +15,12 @@ const objects = @import("objects.zig");
 const Str = c.Str;
 const Dir = c.Dir;
 
-pub const Mode = union(enum) { stats, preview, apply, automatic: schedule.Policy };
+pub const Mode = union(enum) {
+    stats,
+    preview,
+    apply,
+    automatic: struct { policy: schedule.Policy, started: std.Io.Timestamp },
+};
 const Entry = struct {
     key: store.Key,
     info: store.Info,
@@ -44,6 +49,8 @@ const Sweep = struct {
     total: u64 = 0,
     removed: u64 = 0,
     busy: usize = 0,
+    busy_measured: usize = 0,
+    busy_bytes: u64 = 0,
     metrics: schedule.Metrics = .{},
 
     // Both targets are satisfied by the same removals. Do not add the
@@ -54,6 +61,21 @@ const Sweep = struct {
 
     fn pressureReason(self: *const Sweep) Str {
         return if (self.total > self.limit) "over budget" else "low disk space";
+    }
+
+    // A building project can change during the walk. Never use its
+    // approximate size as evidence for deleting another project's outputs.
+    fn estimateBusy(self: *Sweep, dir: Dir, key: store.Key, name: Str) !void {
+        const app = self.app;
+        if (!try store.lockFile(dir).tryLock(app.io, .shared)) return error.WouldBlock;
+        const info = try store.verify(app, dir, key);
+        if (!c.eq(info.name, name)) return error.UnownedCache;
+        const local = try dir.openDir(app.io, "local", c.open_options);
+        defer local.close(app.io);
+        const bytes = try app.size(local);
+        self.busy_measured += 1;
+        self.busy_bytes += bytes;
+        try app.print("Busy (estimate): {d:.1} MiB  {s}\n", .{ c.sizeMiB(bytes), info.label });
     }
 
     fn inventory(self: *Sweep) ![]Entry {
@@ -67,6 +89,10 @@ const Sweep = struct {
             defer dir.close(app.io);
             if (!try store.lockFile(dir).tryLock(app.io, .exclusive)) {
                 self.busy += 1;
+                if (self.mode == .stats) self.estimateBusy(dir, key, entry.name) catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled, error.WriteFailed => return err,
+                    else => try app.print("Busy (size unavailable): {s}\n", .{entry.name}),
+                };
                 if (self.explain) try app.print("Skip {s}  project locked by a build\n", .{entry.name});
                 continue;
             }
@@ -264,7 +290,7 @@ const Sweep = struct {
                     .superseded_strip => "superseded strip chain",
                     .changed_strip => "strip chain with changed Zig source",
                     .changed_dylib => "dynamic library with changed Zig source",
-                    .orphan => "confirmed unreferenced pair",
+                    .orphan => if (item.run != null) "confirmed test with only a leaf run" else "confirmed unreferenced pair",
                     .adopted_output => "pre-adoption compiler output",
                 };
                 try app.print("  Pressure: {s}  {s}\n", .{ reason, item.name });
@@ -325,13 +351,11 @@ const Sweep = struct {
     fn reportObjects(self: *Sweep, entry: Entry) !void {
         const dir = try self.reacquire(entry) orelse return;
         defer dir.close(self.app.io);
-        const local = try dir.openDir(self.app.io, "local", c.open_options);
-        defer local.close(self.app.io);
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         var app = self.app;
         app.alloc = arena.allocator();
-        try objects.report(app, local, self.now, self.generations);
+        try objects.report(app, dir, self.now, self.generations);
     }
 
     fn sweep(self: *Sweep, compiler: Str, entries: []Entry) !void {
@@ -385,15 +409,31 @@ const Sweep = struct {
             }
         }
         if (self.mode == .automatic) return;
+        if (self.explain and self.metrics.pending_orphans > 0) {
+            try self.app.print("Awaiting confirmation: {d} pairs ({d:.1} MiB).{s}\n", .{
+                self.metrics.pending_orphans,
+                c.sizeMiB(self.metrics.pending_bytes),
+                if (self.mode == .preview) " Preview does not start the 2h observation period." else "",
+            });
+        }
         if (self.mode != .stats) try self.app.print("{s}: {d:.1} MiB. ", .{
             if (self.mode == .preview) "Preview" else "Removed", c.sizeMiB(self.removed),
         });
-        try self.app.print("{s}: {d:.1} MiB / {d} MiB. Busy projects skipped: {d}.\n", .{
+        try self.app.print("{s}{s}: {d:.1} MiB / {d} MiB. Busy projects skipped: {d}.\n", .{
             if (self.mode == .preview) "After GC" else "Managed",
+            if (self.busy > 0) " (excluding busy projects)" else "",
             c.sizeMiB(self.total),
             self.limit / c.mib,
             self.busy,
         });
+        if (self.mode == .stats and self.busy_measured > 0) {
+            try self.app.print("Estimated total including {d} busy project{s}: {d:.1} MiB. Unmeasured: {d}.\n", .{
+                self.busy_measured,
+                if (self.busy_measured == 1) "" else "s",
+                c.sizeMiB(self.total + self.busy_bytes),
+                self.busy - self.busy_measured,
+            });
+        }
         if (self.total > self.limit) {
             try self.app.print("Over budget by {d:.1} MiB.\n", .{c.sizeMiB(self.total - self.limit)});
             if (self.mode != .stats) try self.app.print("The size budget alone never removes an existing project cache.\n", .{});
@@ -423,7 +463,7 @@ pub fn run(app: c.App, mode: Mode, compiler: Str, explain: bool) !void {
     const now = app.now();
     var action: schedule.Action = .sweep;
     if (mode == .automatic) {
-        action = try schedule.decide(app, root, mode.automatic, now);
+        action = try schedule.decide(app, root, mode.automatic.policy, now, mode.automatic.started);
         if (action == .off or action == .wait) return;
         if (minimum > 0) space = disk.Space.measure(app, minimum);
     }

@@ -56,7 +56,7 @@ pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, snapshot: *const man
             snapshot.outputs.count(), snapshot.unfinished.count(),
         });
     }
-    const proofs = try history.proofs(app, cache, objects, snapshot, usage, ctx.state.now, locks.apply);
+    const proofs = try history.proofs(app, ctx.dir, cache, objects, snapshot, usage, ctx.state.now, locks.apply);
     ctx.metrics.repaired_tasks += proofs.repaired;
     ctx.metrics.synced_tasks += proofs.synced;
     if (explain and proofs.repaired > 0) try app.print("  {s} history for {d} vanished task{s}\n", .{ if (locks.apply) "Repaired" else "Would repair", proofs.repaired, if (proofs.repaired == 1) "" else "s" });
@@ -120,12 +120,14 @@ pub fn candidates(app: c.App, cache: c.Dir, objects: c.Dir, snapshot: *const man
 
 // Counts describe the references before a sweep. Use gc --explain to see
 // which stale tasks pressure could invalidate.
-pub fn report(app: c.App, cache: c.Dir, now: i64, keep: usize) !void {
+pub fn report(app: c.App, entry_dir: c.Dir, now: i64, keep: usize) !void {
+    const cache = try entry_dir.openDir(app.io, "local", c.open_options);
+    defer cache.close(app.io);
     const o = try cache.openDir(app.io, "o", c.open_options);
     defer o.close(app.io);
     const snapshot = try manifest.Snapshot.forStats(app, cache);
     const traces = try @import("usage.zig").load(app, cache, now);
-    const proofs = try history.proofs(app, cache, o, &snapshot, &traces, now, false);
+    const proofs = try history.proofs(app, entry_dir, cache, o, &snapshot, &traces, now, false);
     if (proofs.repaired > 0) try app.print("  History: {d} vanished task{s} can be repaired on the next sweep.\n", .{ proofs.repaired, if (proofs.repaired == 1) "" else "s" });
     if (proofs.synced > 0) try app.print("  History: {d} settled task{s} will sync on the next sweep.\n", .{ proofs.synced, if (proofs.synced == 1) "" else "s" });
     var referenced: u64 = 0;

@@ -16,9 +16,9 @@ const disk = @import("disk.zig");
 const gc = @import("gc.zig");
 const schedule = @import("schedule.zig");
 const Str = c.Str;
-const version = "0.18.0";
+const version = "0.19.0";
 const help =
-    \\zig-cache 0.18.0  |  Manage local Zig build caches
+    \\zig-cache 0.19.0  |  Manage local Zig build caches
     \\
     \\  zig-cache build [args...]        Build with a managed cache
     \\  zig-cache trace [step] [-D...]   Build and record generated outputs
@@ -90,6 +90,7 @@ fn invoke(app: c.App, args: []const Str, tracing: bool) !u8 {
         if (tracing) return error.NativeTrace;
         return std.process.replace(app.io, .{ .argv = argv, .environ_map = app.env });
     }
+    const started = std.Io.Timestamp.now(app.io, .real);
     const term = block: {
         const lease = try store.acquire(app, desc);
         defer lease.close(app.io);
@@ -121,7 +122,7 @@ fn invoke(app: c.App, args: []const Str, tracing: bool) !u8 {
         .signal => |sig| @intCast(128 + @backingInt(sig)),
         else => 1,
     };
-    if (code == 0 and policy != .off) gc.run(app, .{ .automatic = policy }, compiler, false) catch |err| {
+    if (code == 0 and policy != .off) gc.run(app, .{ .automatic = .{ .policy = policy, .started = started } }, compiler, false) catch |err| {
         std.log.warn("automatic GC skipped ({s})", .{@errorName(err)});
     };
     return code;

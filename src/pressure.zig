@@ -438,7 +438,12 @@ pub const Plan = struct {
                     },
                     .none => {},
                 }
-                if (run != null or snap.live.contains(hash)) continue;
+                // A failed or overlapping build can leave only the run
+                // manifest. The leaf checks above rule out other consumers,
+                // downstream dependencies and nonempty run outputs.
+                if (consumer) |link| {
+                    if (!isTest(link.name)) continue;
+                } else if (snap.live.contains(hash)) continue;
                 break :blk .orphan;
             };
             try list.append(a, .{
@@ -496,11 +501,19 @@ pub const Plan = struct {
                     if (recent.items.len < required or recent.items[required - 1] <= item.time) continue;
                 },
             }
-            if (item.reason == .orphan and !try ctx.state.observe(app, item.key, item.id)) {
-                ctx.metrics.pending_orphans += 1;
-                ctx.metrics.pending_bytes += item.bytes;
-                if (ctx.explain) try app.print("  Keep {s}  unreferenced pair {s}, needs confirmation after 2h ({d:.1} MiB)\n", .{ &item.key, item.name, c.sizeMiB(item.bytes) });
-                continue;
+            if (item.reason == .orphan) {
+                const identity = if (item.run) |input|
+                    reclaim.testIdentity(item.id, input, snap.outputs.get(input).?, locks.records.get(input).?.stat)
+                else
+                    item.id;
+                if (!try ctx.state.observe(app, item.key, identity)) {
+                    ctx.metrics.pending_orphans += 1;
+                    ctx.metrics.pending_bytes += item.bytes;
+                    if (ctx.explain) try app.print("  Keep {s}  {s} {s}, needs confirmation after 2h ({d:.1} MiB)\n", .{
+                        &item.key, if (item.run != null) "test with only a leaf run" else "unreferenced pair", item.name, c.sizeMiB(item.bytes),
+                    });
+                    continue;
+                }
             }
             list.items[n] = item;
             n += 1;

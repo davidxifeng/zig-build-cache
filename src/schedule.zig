@@ -109,13 +109,17 @@ pub const Policy = enum {
 
 pub const Action = union(enum) { off, wait: i64, probe, sweep };
 
-fn age(app: c.App, root: c.Dir, name: c.Str, now: i64) !?i64 {
+fn modified(app: c.App, root: c.Dir, name: c.Str) !?std.Io.Timestamp {
     const st = root.statFile(app.io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
     if (st.kind != .file or st.nlink != 1) return error.InvalidTimestampFile;
-    const elapsed = now - st.mtime.toSeconds();
+    return st.mtime;
+}
+
+fn age(now: i64, stamp: ?std.Io.Timestamp) ?i64 {
+    const elapsed = now - (stamp orelse return null).toSeconds();
     return if (elapsed < 0) null else elapsed;
 }
 
@@ -130,19 +134,30 @@ fn plan(policy: Policy, sweep_age: ?i64, probe_age: ?i64) Action {
     return .{ .wait = @min(interval - since_check, c.hour - elapsed) };
 }
 
-pub fn decide(app: c.App, root: c.Dir, policy: Policy, now: i64) !Action {
+pub fn decide(app: c.App, root: c.Dir, policy: Policy, now: i64, started: ?std.Io.Timestamp) !Action {
     if (policy == .off) return .off;
-    const elapsed = try age(app, root, sweep_stamp, now);
-    const probe_age = if (policy == .auto and (elapsed orelse c.hour) < c.hour)
-        try age(app, root, probe_stamp, now)
+    const sweep = try modified(app, root, sweep_stamp);
+    const elapsed = age(now, sweep);
+    const probe = if (policy == .auto and (elapsed orelse c.hour) < c.hour)
+        try modified(app, root, probe_stamp)
     else
         null;
-    return plan(policy, elapsed, probe_age);
+    const action = plan(policy, elapsed, age(now, probe));
+    // A check completed during this build could not count its locked
+    // project. Recheck the budget after releasing the lease, even when
+    // another project's successful build just reset the shared clock.
+    if (action == .wait and started != null) {
+        for ([_]?std.Io.Timestamp{ sweep, probe }) |stamp| {
+            const time = stamp orelse continue;
+            if (time.nanoseconds >= started.?.nanoseconds and time.toSeconds() <= now) return .probe;
+        }
+    }
+    return action;
 }
 
 pub fn report(app: c.App, root: c.Dir, now: i64) !void {
     const policy = Policy.read(app) catch return app.print("Automatic GC: invalid ZCACHE_AUTO_GC.\n", .{});
-    const action = decide(app, root, policy, now) catch |err|
+    const action = decide(app, root, policy, now, null) catch |err|
         return app.print("Automatic GC: schedule unavailable ({s}).\n", .{@errorName(err)});
     try app.print("Automatic GC: {s}. ", .{@tagName(policy)});
     switch (action) {
@@ -153,7 +168,7 @@ pub fn report(app: c.App, root: c.Dir, now: i64) !void {
     }
     // The shared sweep stamp records a completed pass, even if no objects
     // were eligible. Manual GC and budget-only probes leave it untouched.
-    if (age(app, root, sweep_stamp, now) catch null) |seconds| {
+    if (age(now, modified(app, root, sweep_stamp) catch null)) |seconds| {
         try app.print("Last automatic sweep: {d}h {d}m {d}s ago.\n", .{
             @divTrunc(seconds, c.hour), @mod(@divTrunc(seconds, 60), 60), @mod(seconds, 60),
         });

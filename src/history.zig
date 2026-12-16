@@ -158,7 +158,7 @@ fn gone(app: c.App, o: c.Dir, key: Hash, snapshot: *const manifest.Snapshot, tra
         !traces.seen.contains(key) and try absent(app, o, key);
 }
 
-pub fn proofs(app: c.App, local: c.Dir, o: c.Dir, snapshot: *const manifest.Snapshot, traces: *const Usage, now: i64, apply: bool) !Proofs {
+pub fn proofs(app: c.App, entry_dir: c.Dir, local: c.Dir, o: c.Dir, snapshot: *const manifest.Snapshot, traces: *const Usage, now: i64, apply: bool) !Proofs {
     var tasks = try load(app, local);
     var result: Proofs = .{};
     var missing: std.ArrayList(Hash) = .empty;
@@ -173,6 +173,13 @@ pub fn proofs(app: c.App, local: c.Dir, o: c.Dir, snapshot: *const manifest.Snap
         if (tasks.get(input.*)) |versions| {
             for (versions.items) |v| try result.protected.put(app.alloc, v.output, input.*);
         }
+    }
+    // An adopted cache has no managed history until its first successful
+    // build. Its imported manifests alone cannot establish that baseline.
+    if (tasks.count() == 0) {
+        if (entry_dir.statFile(app.io, store.origin, .{ .follow_symlinks = false })) |_| {
+            return result;
+        } else |err| if (err != error.FileNotFound) return err;
     }
     var iter = tasks.iterator();
     while (iter.next()) |task| {
@@ -241,6 +248,21 @@ pub fn proofs(app: c.App, local: c.Dir, o: c.Dir, snapshot: *const manifest.Snap
             }
             _ = tasks.remove(key);
         }
+    }
+    // A build may finish a brand-new compiler task before a later step
+    // fails or another builder prevents recording. Seed its current output
+    // exactly as record() would. A first observation proves no replacement.
+    var finalized = snapshot.outputs.iterator();
+    while (finalized.next()) |mapping| {
+        const input = mapping.key_ptr.*;
+        const output = mapping.value_ptr.*;
+        if (tasks.contains(input) or !try exists(app, o, output)) continue;
+        var versions: Versions = .empty;
+        _ = try advance(app.alloc, &versions, output, now);
+        try tasks.put(app.alloc, input, versions);
+        try result.current.put(app.alloc, input, {});
+        result.synced += 1;
+        dirty = true;
     }
     for (vanished_outputs.items) |key| _ = tasks.remove(key);
     result.repaired = missing.items.len + vanished_outputs.items.len;
