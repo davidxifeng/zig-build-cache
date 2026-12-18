@@ -1,6 +1,4 @@
-//! Only recognize the observed Zig tmp/<16 hex>/<name>_zcu.o layout.
-//! Adoption preserves these files. Managed GC can remove an old, unreferenced
-//! object by name, but must never recursively delete a scratch directory.
+//! Validate Zig scratch objects during adoption. Move the entire cache intact.
 const std = @import("std");
 const c = @import("common.zig");
 const store = @import("store.zig");
@@ -73,21 +71,10 @@ pub const Item = struct {
         self.dir.close(app.io);
     }
 
-    pub fn age(self: Item, now: i64) i64 {
-        return now - @max(self.dir_stat.mtime.toSeconds(), self.stat.mtime.toSeconds());
-    }
-
     pub fn check(self: Item, app: c.App, tmp: Dir) !void {
         if (!c.sameStat(self.dir_stat, try tmp.statFile(app.io, &self.key, .{ .follow_symlinks = false })) or
             !c.sameStat(self.stat, try self.dir.statFile(app.io, self.name, .{ .follow_symlinks = false })))
             return error.SourceChanged;
-    }
-
-    pub fn remove(self: Item, app: c.App, tmp: Dir) !void {
-        try self.check(app, tmp);
-        try self.dir.deleteFile(app.io, self.name);
-        // A concurrent addition must survive even if a native tool ignores locks.
-        tmp.deleteDir(app.io, &self.key) catch |err| if (err != error.DirNotEmpty) return err;
     }
 };
 
@@ -109,7 +96,7 @@ pub const Inventory = struct {
             try self.items.ensureUnusedCapacity(app.alloc, 1);
             const item = try Item.open(app, tmp, entry.name[0..16].*);
             self.items.appendAssumeCapacity(item);
-            if (item.age(now) < c.hour) return error.RecentScratch;
+            if (now - @max(item.dir_stat.mtime.toSeconds(), item.stat.mtime.toSeconds()) < c.hour) return error.RecentScratch;
             self.bytes += item.stat.size;
         }
     }

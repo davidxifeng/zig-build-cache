@@ -4,7 +4,6 @@ pub const Dir = std.Io.Dir;
 pub const mib = 1024 * 1024;
 pub const hour = 3600;
 pub const day = 24 * hour;
-pub const grace = 2 * hour;
 pub const open_options: Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
 
 pub fn eq(a: Str, b: Str) bool {
@@ -68,13 +67,6 @@ pub const App = struct {
 
     pub fn now(self: App) i64 {
         return std.Io.Timestamp.now(self.io, .real).toSeconds();
-    }
-
-    pub fn generations(self: App) !usize {
-        const value = self.env.get("ZCACHE_KEEP_GENERATIONS") orelse return 1;
-        const n = std.fmt.parseUnsigned(usize, value, 10) catch return error.InvalidGenerations;
-        if (n == 0) return error.InvalidGenerations;
-        return n;
     }
 
     pub fn limit(self: App) !u64 {

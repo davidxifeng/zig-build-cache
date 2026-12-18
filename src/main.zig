@@ -5,7 +5,6 @@ const store = @import("store.zig");
 const project = @import("project.zig");
 const cache_paths = @import("cache_paths.zig");
 const manifest = @import("manifest.zig");
-const history = @import("history.zig");
 const usage = @import("usage.zig");
 const trace = @import("trace.zig");
 const global = @import("global.zig");
@@ -16,9 +15,9 @@ const disk = @import("disk.zig");
 const gc = @import("gc.zig");
 const schedule = @import("schedule.zig");
 const Str = c.Str;
-const version = "0.19.0";
-const help =
-    \\zig-cache 0.19.0  |  Manage local Zig build caches
+const version = "0.20.0";
+const help = "zig-cache " ++ version ++
+    \\  |  Manage local Zig build caches
     \\
     \\  zig-cache build [args...]        Build with a managed cache
     \\  zig-cache trace [step] [-D...]   Build and record generated outputs
@@ -32,12 +31,13 @@ const help =
     \\  zig-cache global                 Analyze Zig's global cache, read only
     \\  zig-cache global objects [--explain]  Match global objects to manifests
     \\  zig-cache global gc [--objects] [--days N] [--reclaim-mib N] [--explain] [--apply]  Prune global ZIR or paired outputs
-    \\  zig-cache gc [--explain] [--apply]  Preview or apply eviction
+    \\  zig-cache gc [--explain] [--apply]  Preview or remove whole project caches
     \\  zig-cache doctor [dir]           Show configuration, project caches and build route
     \\  zig-cache --version              Print wrapper version
     \\
     \\Also wraps test, run, build-exe, build-lib, build-obj and test-obj.
-    \\ZCACHE_MAX_MIB=2048  ZCACHE_MIN_FREE_MIB=0  ZCACHE_KEEP_GENERATIONS=1  ZCACHE_WORKTREES=0
+    \\ZCACHE_MAX_MIB=2048  ZCACHE_WORKTREES=0
+    \\ZCACHE_MIN_FREE_MIB defaults to 2% of capacity (max 8 GiB). Set to 0 to disable.
     \\ZCACHE_HOME=~/.cache/zig/projects  ZIG_GLOBAL_CACHE_DIR=~/.cache/zig/global
     \\ZCACHE_AUTO_GC=auto|always|off  ZCACHE_EXISTING=managed|preserve
     \\
@@ -81,7 +81,6 @@ fn invoke(app: c.App, args: []const Str, tracing: bool) !u8 {
     const policy = try schedule.Policy.read(app);
     _ = try app.limit();
     _ = try disk.reserve(app);
-    _ = try app.generations();
     const compiler = try app.version();
     if (tracing and !manifest.supported(compiler)) return error.UnsupportedTrace;
     const base = try store.project(app, args);
@@ -93,7 +92,7 @@ fn invoke(app: c.App, args: []const Str, tracing: bool) !u8 {
     const started = std.Io.Timestamp.now(app.io, .real);
     const term = block: {
         const lease = try store.acquire(app, desc);
-        defer lease.close(app.io);
+        defer lease.dir.close(app.io);
         var env = try app.env.clone(app.alloc);
         const managed_local = try app.join(&.{ app.root, desc.name, "local" });
         try env.put("ZIG_LOCAL_CACHE_DIR", managed_local);
@@ -107,13 +106,11 @@ fn invoke(app: c.App, args: []const Str, tracing: bool) !u8 {
             });
             break :normal try child.wait(app.io);
         };
-        store.lockFile(lease).setTimestampsNow(app.io) catch |err| std.log.warn("last use: {s}", .{@errorName(err)});
-        if (result == .exited and result.exited == 0 and manifest.supported(compiler)) {
-            if (tracing) try usage.record(app, lease, store.keyFor(base), &outputs);
-            history.record(app, lease) catch |err| switch (err) {
-                error.FileNotFound, error.NoManifests, error.IncompleteManifest => {},
-                else => std.log.warn("cache history skipped ({s})", .{@errorName(err)}),
-            };
+        store.lockFile(lease.dir).setTimestampsNow(app.io) catch |err| std.log.warn("last use: {s}", .{@errorName(err)});
+        if (result == .exited and result.exited == 0) {
+            if (tracing) try usage.record(app, lease.dir, store.keyFor(base), &outputs);
+            if (lease.cold) gc.recordCold(app, lease.dir) catch |err|
+                std.log.warn("cold cache size unavailable ({s})", .{@errorName(err)});
         }
         break :block result;
     };
@@ -122,7 +119,7 @@ fn invoke(app: c.App, args: []const Str, tracing: bool) !u8 {
         .signal => |sig| @intCast(128 + @backingInt(sig)),
         else => 1,
     };
-    if (code == 0 and policy != .off) gc.run(app, .{ .automatic = .{ .policy = policy, .started = started } }, compiler, false) catch |err| {
+    if (code == 0 and policy != .off) gc.run(app, .{ .automatic = .{ .policy = policy, .started = started } }, false) catch |err| {
         std.log.warn("automatic GC skipped ({s})", .{@errorName(err)});
     };
     return code;
@@ -168,7 +165,7 @@ fn command(app: c.App, args: []const Str) !u8 {
                 explain = true;
             } else return error.InvalidGcArguments;
         }
-        try gc.run(app, if (apply) .apply else .preview, try app.version(), explain);
+        try gc.run(app, if (apply) .apply else .preview, explain);
     } else if (c.eq(args[0], "global")) {
         if (args.len >= 2 and c.eq(args[1], "objects")) {
             try global_objects.run(app, args[2..]);
@@ -183,19 +180,17 @@ fn command(app: c.App, args: []const Str) !u8 {
         try global.report(app);
     } else if (c.eq(args[0], "stats")) {
         if (args.len > 2 or (args.len == 2 and !c.eq(args[1], "--global"))) return error.InvalidArguments;
-        try gc.run(app, .stats, "", false);
+        try gc.run(app, .stats, false);
         if (args.len == 2) try global.report(app);
     } else if (c.eq(args[0], "doctor") and args.len <= 2) {
         try cache_paths.check(app, null, &.{});
         const ver = try app.version();
-        const generations = try app.generations();
-        try app.print("zig-cache {s}\nZig {s} ({s})\nManaged root: {s}\nBudget: {d} MiB\nGenerations: {d} per input (including current)\nWorktree sharing: {s}\nObject analysis: {s}\n", .{
+        try app.print("zig-cache {s}\nZig {s} ({s})\nManaged root: {s}\nBudget: {d} MiB\nProject GC: expire after 7 days, budget LRU after 6h, oversized reset at most once per 6h\nWorktree sharing: {s}\nManifest inspection: {s}\n", .{
             version,
             ver,
             app.zig,
             app.root,
             (try app.limit()) / c.mib,
-            generations,
             if (c.eq(app.env.get("ZCACHE_WORKTREES") orelse "0", "1")) "on" else "off",
             if (manifest.supported(ver)) "enabled" else "unsupported",
         });
@@ -249,7 +244,6 @@ pub fn main(init: std.process.Init) u8 {
             error.GlobalCacheBusy => "global manifests in use, stop Zig processes and retry",
             error.InvalidBudget => "InvalidBudget: ZCACHE_MAX_MIB must be a positive integer",
             error.InvalidGcArguments => "InvalidGcArguments: use gc [--explain] [--apply]",
-            error.InvalidGenerations => "ZCACHE_KEEP_GENERATIONS must be a positive integer",
             error.UnownedCache => "cache identity mismatch, refusing to reuse this directory",
             error.ExpectedAbsoluteCacheHome => "ZCACHE_HOME requires an absolute path",
             error.ExpectedAbsoluteZigPath => "ZCACHE_ZIG requires an absolute path",
@@ -272,10 +266,6 @@ test "explicit cache settings win but program arguments are opaque" {
 
 test {
     _ = @import("global_payload.zig");
-    _ = @import("macho.zig");
-    _ = @import("pressure.zig");
-    _ = @import("reclaim.zig");
-    _ = @import("temporary.zig");
     _ = project;
     _ = cache_paths;
     _ = global_objects;
@@ -287,7 +277,6 @@ test {
     _ = usage;
     _ = trace;
     _ = manifest;
-    _ = history;
     _ = objects;
     _ = store;
     _ = gc;

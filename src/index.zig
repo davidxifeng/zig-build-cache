@@ -1,4 +1,4 @@
-//! Bounded, checksummed metadata stored under the managed local directory.
+//! Bounded, checksummed metadata stored in a managed project.
 const std = @import("std");
 const c = @import("common.zig");
 pub const max_bytes = 16 * c.mib;

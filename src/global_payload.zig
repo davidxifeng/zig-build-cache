@@ -7,7 +7,7 @@ const scratch = @import("scratch.zig");
 const File = std.Io.File;
 const Dir = c.Dir;
 
-const Kind = enum { object, archive, executable, dylib, wasm };
+const Kind = enum { object, archive, executable, wasm };
 
 fn identify(name: c.Str, buf: *const [68]u8) ?Kind {
     const wasm = c.eq(buf[0..8], "\x00asm\x01\x00\x00\x00");
@@ -19,7 +19,6 @@ fn identify(name: c.Str, buf: *const [68]u8) ?Kind {
     if (c.eq(buf[0..4], "\xcf\xfa\xed\xfe")) {
         const kind = std.mem.readInt(u32, buf[12..16], .little);
         if (kind == 2) return .executable;
-        if (kind == 6 and std.mem.endsWith(u8, name, ".dylib")) return .dylib;
     }
     if (c.eq(buf[0..4], "\x7fELF") and (buf[4] == 1 or buf[4] == 2) and buf[6] == 1) {
         const typ = switch (buf[5]) {
@@ -46,10 +45,6 @@ const Part = struct {
             .object => return false,
             .executable => return c.eq(output.name, stem),
             .wasm => return c.eq(std.mem.cutSuffix(u8, output.name, ".wasm") orelse return false, stem),
-            .dylib => {
-                const lib = std.mem.cutSuffix(u8, output.name, ".dylib") orelse return false;
-                return c.eq(std.mem.cutPrefix(u8, lib, "lib") orelse return false, stem);
-            },
             .archive => {
                 const lib = std.mem.cutSuffix(u8, output.name, ".a") orelse return false;
                 return c.eq(lib, stem) or c.eq(std.mem.cutPrefix(u8, lib, "lib") orelse return false, stem);
@@ -67,15 +62,6 @@ pub const Payload = struct {
     bytes: u64 = 0,
 
     pub fn open(app: c.App, o: Dir, key: store.Key, cutoff: i64) !Payload {
-        return openChecked(app, o, key, cutoff, false);
-    }
-
-    // Managed builds on Linux may produce a single ELF executable.
-    pub fn openManaged(app: c.App, o: Dir, key: store.Key) !Payload {
-        return openChecked(app, o, key, std.math.maxInt(i64), true);
-    }
-
-    fn openChecked(app: c.App, o: Dir, key: store.Key, cutoff: i64, managed: bool) !Payload {
         const io = app.io;
         const dir = try o.openDir(io, &key, c.open_options);
         errdefer dir.close(io);
@@ -98,13 +84,12 @@ pub const Payload = struct {
             var buf: [68]u8 = undefined;
             if (try file.readPositionalAll(io, &buf, 0) != buf.len) return error.UnknownOutput;
             const kind = identify(entry.name, &buf) orelse return error.UnknownOutput;
-            if (kind == .dylib and !managed) return error.UnknownOutput;
             self.parts[self.len] = .{ .name = try app.alloc.dupe(u8, entry.name), .kind = kind, .stat = st, .file = file };
             self.len += 1;
             self.bytes += st.size;
         }
         switch (self.len) {
-            1 => if (self.parts[0].kind != .object and self.parts[0].kind != .archive and !(managed and self.parts[0].kind == .executable)) return error.UnknownOutput,
+            1 => if (self.parts[0].kind != .object and self.parts[0].kind != .archive) return error.UnknownOutput,
             2 => if (!self.parts[0].matches(self.parts[1]) and !self.parts[1].matches(self.parts[0])) return error.UnknownOutput,
             else => return error.UnknownOutput,
         }

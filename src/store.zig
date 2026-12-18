@@ -2,6 +2,7 @@
 //! be evicted, so new builders never lock a replacement inode during GC.
 const std = @import("std");
 const c = @import("common.zig");
+const index = @import("index.zig");
 const Str = c.Str;
 const Dir = c.Dir;
 const path = std.fs.path;
@@ -166,14 +167,25 @@ pub fn openEntry(app: c.App, desc: Description, create: bool) !?Dir {
 }
 
 pub const origin = ".zig-cache-origin-v1";
+pub const cold_size = ".cold-size";
 
-pub fn acquire(app: c.App, desc: Description) !Dir {
+pub const Lease = struct { dir: Dir, cold: bool };
+
+fn coldPending(app: c.App, dir: Dir, inode: std.Io.File.INode) bool {
+    const data = (index.read(app, dir, cold_size) catch return false) orelse return false;
+    const id = std.fmt.parseUnsigned(std.Io.File.INode, data, 10) catch return false;
+    return id == inode;
+}
+
+pub fn acquire(app: c.App, desc: Description) !Lease {
     const dir = try openEntry(app, desc, true) orelse return error.UnownedCache;
     errdefer dir.close(app.io);
     const lock = lockFile(dir);
     try lock.lock(app.io, .shared);
     _ = try verify(app, dir, desc.key);
+    var created = false;
     if (dir.createDir(app.io, "local", .fromMode(0o700))) |_| {
+        created = true;
         // A newly created cache cannot inherit an evicted cache's origin.
         dir.deleteFile(app.io, origin) catch |err| if (err != error.FileNotFound) return err;
     } else |err| switch (err) {
@@ -181,9 +193,18 @@ pub fn acquire(app: c.App, desc: Description) !Dir {
         else => return err,
     }
     const local = try dir.openDir(app.io, "local", c.open_options);
-    local.close(app.io);
+    defer local.close(app.io);
+    const inode = (try local.stat(app.io)).inode;
+    var cold = created;
+    if (created) {
+        // Mark the new cache pending so a failed initial build still lets the
+        // first successful build record its cold size.
+        index.write(app, dir, cold_size, try std.fmt.allocPrint(app.alloc, "{d}", .{inode})) catch {};
+    } else {
+        cold = coldPending(app, dir, inode);
+    }
     try lock.setTimestampsNow(app.io);
-    return dir;
+    return .{ .dir = dir, .cold = cold };
 }
 
 test "compiler and project both contribute to identity" {

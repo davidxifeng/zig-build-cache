@@ -1,17 +1,12 @@
-//! A preview and an actual sweep use the same plan. Logical sizes exclude
-//! busy entries and metadata. Size pressure can retire old generations and
-//! vanished temporary workspaces. Expiry and a disk reserve are separate.
+//! Managed GC treats a verified project's local/ as a single disposable unit.
+//! There is no dependency on the compiler or its cache layout.
 const std = @import("std");
 const c = @import("common.zig");
 const disk = @import("disk.zig");
-const temporary = @import("temporary.zig");
-const reclaim = @import("reclaim.zig");
+const index = @import("index.zig");
 const schedule = @import("schedule.zig");
 const store = @import("store.zig");
-const manifest = @import("manifest.zig");
 const usage = @import("usage.zig");
-const temp = @import("scratch.zig");
-const objects = @import("objects.zig");
 const Str = c.Str;
 const Dir = c.Dir;
 
@@ -21,11 +16,88 @@ pub const Mode = union(enum) {
     apply,
     automatic: struct { policy: schedule.Policy, started: std.Io.Timestamp },
 };
+
+const Inode = std.Io.File.INode;
+const reset = ".last-reset";
+const trash = ".removing";
+const recent = 6 * c.hour;
+
+fn coldRecorded(app: c.App, dir: Dir, inode: Inode) bool {
+    const data = (index.read(app, dir, store.cold_size) catch return false) orelse return false;
+    const id, const size = std.mem.cutScalar(u8, data, ' ') orelse return false;
+    if ((std.fmt.parseUnsigned(Inode, id, 10) catch return false) != inode) return false;
+    _ = std.fmt.parseUnsigned(u64, size, 10) catch return false;
+    return true;
+}
+
+// Record exactly one measurement per new cache, while still holding the
+// build lease. The inode prevents an adoption from inheriting this estimate.
+pub fn recordCold(app: c.App, dir: Dir) !void {
+    const local = try dir.openDir(app.io, "local", c.open_options);
+    defer local.close(app.io);
+    const inode = (try local.stat(app.io)).inode;
+    if (coldRecorded(app, dir, inode)) return;
+    const bytes = try app.size(local);
+    try index.write(app, dir, store.cold_size, try std.fmt.allocPrint(app.alloc, "{d} {d}", .{ inode, bytes }));
+}
+
+fn coldBytes(app: c.App, dir: Dir, inode: Inode) !u64 {
+    const data = try index.read(app, dir, store.cold_size) orelse return 0;
+    const id, const size = std.mem.cutScalar(u8, data, ' ') orelse return 0;
+    if (try std.fmt.parseUnsigned(Inode, id, 10) != inode) return 0;
+    return std.fmt.parseUnsigned(u64, size, 10);
+}
+
+const Decision = enum {
+    expired,
+    low_space,
+    budget,
+    oversized,
+    within_budget,
+    recent_use,
+    cooldown,
+    cold_build,
+
+    fn message(self: Decision) Str {
+        return switch (self) {
+            .expired => "idle for 7 days",
+            .low_space => "low disk space, least recently used",
+            .budget => "over budget, least recently used",
+            .oversized => "project exceeds budget",
+            .within_budget => "within budget",
+            .recent_use => "used within 6h",
+            .cooldown => "reset within 6h",
+            .cold_build => "cold build already reaches budget",
+        };
+    }
+};
+
 const Entry = struct {
     key: store.Key,
     info: store.Info,
     bytes: u64,
+    inode: Inode,
+    cold: u64 = 0,
+    last_reset: ?i64 = null,
     trace: ?usage.Summary = null,
+
+    fn decide(self: Entry, now: i64, limit: u64, total: u64, low: bool) Decision {
+        const idle = now - self.info.used.toSeconds();
+        if (idle >= 7 * c.day) return .expired;
+        if (self.bytes == 0) return .within_budget;
+        if (low) return .low_space;
+        if (total <= limit) return .within_budget;
+        if (idle >= recent and total > self.bytes) return .budget;
+        if (self.bytes <= limit) return .recent_use;
+        if (self.last_reset) |stamp| {
+            if (stamp <= now and now - stamp < recent) return .cooldown;
+        }
+        // A cold build can itself exceed the entire store budget. Allow one
+        // budget's worth of growth before another reset would be useful.
+        if (self.cold >= limit and self.bytes <= self.cold +| limit) return .cold_build;
+        return .oversized;
+    }
+
     fn largest(_: void, a: Entry, b: Entry) bool {
         if (a.bytes == b.bytes) return older({}, a, b);
         return a.bytes > b.bytes;
@@ -44,7 +116,7 @@ const Sweep = struct {
     root: Dir,
     now: i64,
     limit: u64,
-    generations: usize,
+    minimum: ?u64,
     shortfall: u64,
     total: u64 = 0,
     removed: u64 = 0,
@@ -53,14 +125,27 @@ const Sweep = struct {
     busy_bytes: u64 = 0,
     metrics: schedule.Metrics = .{},
 
-    // Both targets are satisfied by the same removals. Do not add the
-    // shortfall to the amount already required by the size budget.
-    fn needsSpace(self: *const Sweep) bool {
-        return self.total > self.limit or self.removed < self.shortfall;
-    }
-
-    fn pressureReason(self: *const Sweep) Str {
-        return if (self.total > self.limit) "over budget" else "low disk space";
+    // Only resume a deletion if the detached directory is the one recorded
+    // before rename. An unrelated file or link at this name is never removed.
+    fn finishRemoval(self: *Sweep, dir: Dir, info: store.Info) !void {
+        const app = self.app;
+        const st = dir.statFile(app.io, trash, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        const saved = try index.read(app, dir, reset) orelse return error.UnownedCache;
+        if (st.kind != .directory or st.inode != try std.fmt.parseUnsigned(Inode, saved, 10)) return error.UnownedCache;
+        if (self.mode == .stats or self.mode == .preview) {
+            try app.print("Pending removal: {s}/{s}\n", .{ info.name, trash });
+            return;
+        }
+        try dir.deleteTree(app.io, trash);
+        // Resuming an interrupted removal must not refresh a new local/
+        // or cause our own last-use check to report a concurrent build.
+        try store.lockFile(dir).setTimestamps(app.io, .{ .modify_timestamp = .{ .new = info.used } });
+        // Logical bytes can differ greatly from reclaimed space (hard links,
+        // sparse files and snapshots). Only the volume can confirm success.
+        if (self.shortfall > 0) self.shortfall = disk.Space.measure(app, self.minimum).shortfall();
     }
 
     // A building project can change during the walk. Never use its
@@ -106,11 +191,31 @@ const Sweep = struct {
                 if (self.explain) try app.print("Skip {s}  directory name does not match owner\n", .{entry.name});
                 continue;
             }
-            const local = dir.openDir(app.io, "local", c.open_options) catch continue;
+            self.finishRemoval(dir, info) catch |err| {
+                self.metrics.invalid_metadata += 1;
+                if (self.explain) try app.print("Skip {s}  pending removal ({s})\n", .{ info.name, @errorName(err) });
+                continue;
+            };
+            const local = dir.openDir(app.io, "local", c.open_options) catch |err| {
+                if (err != error.FileNotFound) {
+                    self.metrics.invalid_metadata += 1;
+                    if (self.explain) try app.print("Skip {s}  unsafe local directory\n", .{info.name});
+                }
+                continue;
+            };
             defer local.close(app.io);
             const bytes = try app.size(local);
-            const trace = if (self.mode == .stats) usage.summarize(app, local, self.now) catch null else null;
-            try result.append(app.alloc, .{ .key = key, .info = info, .bytes = bytes, .trace = trace });
+            const inode = (try local.stat(app.io)).inode;
+            var item = Entry{ .key = key, .info = info, .bytes = bytes, .inode = inode };
+            if (self.mode == .stats) {
+                item.trace = usage.summarize(app, local, self.now) catch null;
+            } else if (bytes > self.limit) {
+                item.cold = coldBytes(app, dir, inode) catch 0;
+                if (dir.statFile(app.io, reset, .{ .follow_symlinks = false })) |st| {
+                    if (st.kind == .file and st.nlink == 1) item.last_reset = st.mtime.toSeconds();
+                } else |_| {}
+            }
+            try result.append(app.alloc, item);
             self.total += bytes;
         }
         if (self.mode == .stats) {
@@ -120,14 +225,16 @@ const Sweep = struct {
     }
 
     // Entries may have been rebuilt after inventory. Recheck under lock and
-    // never let a stale plan act on a new generation.
+    // never let a stale plan act on a replacement directory.
     fn reacquire(self: *Sweep, entry: Entry) !?Dir {
         const io = self.app.io;
         const dir = try self.root.openDir(io, entry.info.name, c.open_options);
         errdefer dir.close(io);
         if (try store.lockFile(dir).tryLock(io, .exclusive)) {
             const info = try store.verify(self.app, dir, entry.key);
-            if (info.used.nanoseconds == entry.info.used.nanoseconds) return dir;
+            const st = dir.statFile(io, "local", .{ .follow_symlinks = false }) catch null;
+            if (c.eq(info.name, entry.info.name) and info.used.nanoseconds == entry.info.used.nanoseconds and
+                st != null and st.?.kind == .directory and st.?.inode == entry.inode) return dir;
         }
         dir.close(io);
         self.metrics.changed_projects += 1;
@@ -135,287 +242,65 @@ const Sweep = struct {
         return null;
     }
 
-    fn remove(self: *Sweep, dir: Dir, name: Str, bytes: u64, label: Str) !void {
-        const dry = self.mode == .preview;
-        if (!dry) try dir.deleteTree(self.app.io, name);
-        try self.account(name, bytes, label);
-    }
-
-    fn account(self: *Sweep, name: Str, bytes: u64, label: Str) !void {
-        const dry = self.mode == .preview;
-        self.total -|= bytes;
-        self.removed += bytes;
-        if (self.mode != .automatic) try self.app.print("{s} {d:.1} MiB  {s}  {s}\n", .{
-            if (dry) "Would remove" else "Removed", c.sizeMiB(bytes), label, name,
+    fn collect(self: *Sweep, entry: Entry) !void {
+        const app = self.app;
+        const decision = entry.decide(self.now, self.limit, self.total, self.shortfall > 0);
+        const keep = switch (decision) {
+            .expired, .low_space, .budget, .oversized => false,
+            else => true,
+        };
+        if (self.explain) try app.print("{s} {s}  {s}\n", .{
+            if (keep) "Keep" else "Whole cache", entry.info.label, decision.message(),
+        });
+        if (self.explain and decision == .cold_build)
+            try app.print("  Cold build {d:.1} MiB. Reset above {d:.1} MiB.\n", .{ c.sizeMiB(entry.cold), c.sizeMiB(entry.cold +| self.limit) });
+        if (keep) return;
+        const dir = try self.reacquire(entry) orelse return;
+        defer dir.close(app.io);
+        if (self.mode == .preview) {
+            self.shortfall -|= entry.bytes;
+        } else {
+            try index.write(app, dir, reset, try std.fmt.allocPrint(app.alloc, "{d}", .{entry.inode}));
+            try dir.renamePreserve("local", dir, trash, app.io);
+            dir.deleteFile(app.io, store.origin) catch |err| if (err != error.FileNotFound) return err;
+            dir.deleteFile(app.io, store.cold_size) catch |err| if (err != error.FileNotFound) return err;
+            try self.finishRemoval(dir, entry.info);
+        }
+        switch (decision) {
+            .expired => self.metrics.expired += 1,
+            .low_space => self.metrics.low_space += 1,
+            .budget => self.metrics.budget += 1,
+            .oversized => self.metrics.oversized += 1,
+            else => unreachable,
+        }
+        self.total -= entry.bytes;
+        self.removed += entry.bytes;
+        if (self.mode != .automatic) try app.print("{s} {d:.1} MiB  {s}  local\n", .{
+            if (self.mode == .preview) "Would remove" else "Removed", c.sizeMiB(entry.bytes), entry.info.label,
         });
     }
 
-    fn trimScratch(self: *Sweep, app: c.App, local: Dir, entry: *Entry, live_tmp: *const std.AutoHashMapUnmanaged(temp.Key, void)) !void {
-        const tmp = try temp.openTmp(app, local) orelse return;
-        defer tmp.close(app.io);
-        // Enumerate before unlinking. Deleting while iterating can skip entries.
-        var keys: std.ArrayList(temp.Key) = .empty;
-        var iter = tmp.iterate();
-        while (try iter.next(app.io)) |child| {
-            if (child.kind != .directory or !temp.isKey(child.name)) continue;
-            try keys.append(app.alloc, child.name[0..16].*);
-        }
-        for (keys.items) |key| {
-            if (live_tmp.contains(key)) {
-                if (self.explain) try app.print("  Keep tmp/{s}  referenced by a manifest\n", .{&key});
-                continue;
-            }
-            const item = temp.Item.open(app, tmp, key) catch |err| {
-                if (self.explain) try app.print("  Keep tmp/{s}  unchecked ({s})\n", .{ &key, @errorName(err) });
-                continue;
-            };
-            defer item.close(app);
-            if (item.age(self.now) < c.grace) {
-                if (self.explain) try app.print("  Keep tmp/{s}  modified within 2h\n", .{&key});
-                continue;
-            }
-            const name = try app.join(&.{ "tmp", &key, item.name });
-            if (self.explain) try app.print("  Temporary Zig object unchanged for 2h\n", .{});
-            if (self.mode != .preview) try item.remove(app, tmp) else try item.check(app, tmp);
-            try self.account(name, item.stat.size, entry.info.label);
-            self.metrics.scratch_bytes += item.stat.size;
-            entry.bytes -|= item.stat.size;
-        }
-    }
-
-    fn trim(self: *Sweep, entry: *Entry) !void {
-        const app = self.app;
-        const dir = try self.reacquire(entry.*) orelse return;
-        defer dir.close(app.io);
-        const local = try dir.openDir(app.io, "local", c.open_options);
-        defer local.close(app.io);
-        const o = local.openDir(app.io, "o", c.open_options) catch |err| {
-            if (err == error.FileNotFound) self.metrics.no_objects += 1 else self.metrics.invalid_metadata += 1;
-            if (self.explain) try app.print("  Skip object analysis: no usable object directory ({s})\n", .{@errorName(err)});
-            return;
-        };
-        defer o.close(app.io);
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena.deinit();
-        var scratch = app;
-        scratch.alloc = arena.allocator();
-        const traces = usage.load(scratch, local, self.now) catch {
-            self.metrics.invalid_usage += 1;
-            self.metrics.invalid_metadata += 1;
-            if (self.mode != .automatic) try app.print("Skipped object analysis for {s} (InvalidUsage)\n", .{entry.info.label});
-            return;
-        };
-        if (self.explain) try traces.summary().report(app);
-        var state = reclaim.State.load(scratch, local, self.now) catch {
-            self.metrics.invalid_reclaim_index += 1;
-            self.metrics.invalid_metadata += 1;
-            if (self.mode != .automatic) try app.print("Skipped object analysis for {s} (InvalidReclaimIndex)\n", .{entry.info.label});
-            return;
-        };
-        var locks: manifest.Locks = .{ .pressure = self.needsSpace(), .apply = self.mode != .preview, .retiring = state.due() };
-        defer locks.release(scratch);
-        const snapshot = manifest.Snapshot.read(scratch, local, &locks) catch |err| {
-            switch (err) {
-                error.WouldBlock => self.metrics.locked_manifests += 1,
-                error.SourceChanged => self.metrics.changed_projects += 1,
-                error.NoManifests => self.metrics.no_manifests += 1,
-                error.IncompleteManifest => self.metrics.incomplete_manifests += 1,
-                else => self.metrics.invalid_metadata += 1,
-            }
-            if (self.mode != .automatic) try app.print("Skipped object analysis for {s} ({s})\n", .{ entry.info.label, @errorName(err) });
-            return;
-        };
-        self.trimScratch(scratch, local, entry, &snapshot.live_tmp) catch |err| {
-            if (err == error.OutOfMemory or err == error.WriteFailed or err == error.Canceled) return err;
-            if (self.explain) try app.print("  Skipped scratch cleanup ({s})\n", .{@errorName(err)});
-        };
-        var plan = objects.candidates(scratch, local, o, &snapshot, &traces, &locks, self.explain, .{
-            .dir = dir,
-            .key = entry.key,
-            .label = entry.info.label,
-            .keep = self.generations,
-            .state = &state,
-            .metrics = &self.metrics,
-            .explain = self.explain,
-        }) catch |err| {
-            switch (err) {
-                error.WouldBlock => self.metrics.locked_manifests += 1,
-                error.SourceChanged => self.metrics.changed_projects += 1,
-                else => {
-                    self.metrics.invalid_metadata += 1;
-                    switch (err) {
-                        error.MissingManifest => self.metrics.missing_manifests += 1,
-                        error.HistoryOutOfDate => self.metrics.history_out_of_date += 1,
-                        error.InvalidHistory => self.metrics.invalid_history += 1,
-                        else => {},
-                    }
-                },
-            }
-            if (self.mode != .automatic) try app.print("Skipped object analysis for {s} ({s})\n", .{ entry.info.label, @errorName(err) });
-            return;
-        };
-        if (self.explain and traces.peak > 0) try app.print("  Tracked on disk: {d:.2} MiB\n", .{c.sizeMiB(plan.tracked)});
-        for (plan.items) |obj| {
-            const expired = self.now - obj.since() >= c.grace;
-            const pressure = obj.last_seen != null and plan.tracked > traces.budget();
-            if (!expired and !pressure and !self.needsSpace()) {
-                if (self.explain) try app.print("  Keep {s}  replaced less than 2h ago, within budget\n", .{&obj.key});
-                continue;
-            }
-            if (self.explain) try app.print("  Generation {d} of {s}  {s}\n", .{
-                obj.proof.generation, &obj.proof.input, if (expired) "superseded for 2h" else if (pressure) "over trace budget" else self.pressureReason(),
-            });
-            try self.remove(o, &obj.key, obj.bytes, entry.info.label);
-            self.metrics.generation_bytes += obj.bytes;
-            entry.bytes -|= obj.bytes;
-            if (obj.last_seen != null) plan.tracked -|= obj.bytes;
-        }
-        for (plan.pressure.items, 0..) |item, i| {
-            if (!self.needsSpace()) {
-                if (self.explain) try app.print("  Keep {s}  pressure relieved\n", .{&item.key});
-                continue;
-            }
-            const bytes = plan.pressure.process(scratch, local, o, &locks, &state, i) catch |err| switch (err) {
-                error.WouldBlock => {
-                    self.metrics.locked_outputs += 1;
-                    continue;
-                },
-                else => return err,
-            };
-            if (self.explain) {
-                const reason: Str = switch (item.reason) {
-                    .changed_source => "changed Zig source",
-                    .changed_history => "older generation of changed Zig source",
-                    .superseded_test => "superseded test executable",
-                    .superseded_strip => "superseded strip chain",
-                    .changed_strip => "strip chain with changed Zig source",
-                    .changed_dylib => "dynamic library with changed Zig source",
-                    .orphan => if (item.run != null) "confirmed test with only a leaf run" else "confirmed unreferenced pair",
-                    .adopted_output => "pre-adoption compiler output",
-                };
-                try app.print("  Pressure: {s}  {s}\n", .{ reason, item.name });
-                if (item.child) |child| try app.print("    Includes stripped output o/{s}\n", .{&child.key});
-                for ([_]?store.Key{ item.run, item.owner }) |maybe| {
-                    if (maybe) |input| try app.print("    {s} h/{s}\n", .{ if (locks.apply) "Invalidated" else "Would invalidate", &input });
-                }
-            }
-            switch (item.reason) {
-                .superseded_test => self.metrics.test_bytes += bytes,
-                .superseded_strip, .changed_strip => self.metrics.strip_bytes += bytes,
-                .changed_dylib => self.metrics.dylib_bytes += bytes,
-                .orphan => self.metrics.orphan_bytes += bytes,
-                .changed_source, .changed_history => self.metrics.stale_bytes += bytes,
-                .adopted_output => self.metrics.adopted_bytes += bytes,
-            }
-            try self.account(&item.key, bytes, entry.info.label);
-            entry.bytes -|= bytes;
-        }
-        const pruned = try state.prune(scratch, local, o, &locks);
-        self.metrics.pruned_manifests += pruned;
-        if (pruned > 0 and self.mode != .automatic)
-            try app.print("  {s} {d} GC-created empty manifests\n", .{ if (locks.apply) "Pruned" else "Would prune", pruned });
-        if (locks.apply) try state.save(scratch, local);
-    }
-
-    fn evict(self: *Sweep, entry: Entry, vanished: bool) !void {
-        const dir = try self.reacquire(entry) orelse return;
-        defer dir.close(self.app.io);
-        const local = try dir.openDir(self.app.io, "local", c.open_options);
-        defer local.close(self.app.io);
-        if (self.now - entry.info.used.toSeconds() < 7 * c.day) {
-            const summary = usage.summarize(self.app, local, self.now) catch {
-                if (self.explain) try self.app.print("Keep project {s}  unreadable trace data\n", .{entry.info.label});
-                return;
-            };
-            if (summary.peak > 0) {
-                if (self.explain) try self.app.print("Keep project {s}  traced within 24h\n", .{entry.info.label});
-                return;
-            }
-        }
-        if (vanished and !temporary.vanished(self.app, entry.info.label)) return;
-        if (self.explain) {
-            if (vanished) {
-                try self.app.print("  Whole cache: vanished temporary project, idle for at least 1h\n", .{});
-            } else if (self.now - entry.info.used.toSeconds() >= 7 * c.day) {
-                try self.app.print("  Whole cache: idle for 7 days\n", .{});
-            } else try self.app.print("  Whole cache: low disk space, least recently used\n", .{});
-        }
-        try self.remove(dir, "local", entry.bytes, entry.info.label);
-        self.metrics.project_bytes += entry.bytes;
-        if (vanished) self.metrics.expired_temp_projects += 1;
-        if (self.mode != .preview) {
-            dir.deleteFile(self.app.io, store.origin) catch |err| if (err != error.FileNotFound) return err;
-        }
-    }
-
-    fn reportObjects(self: *Sweep, entry: Entry) !void {
-        const dir = try self.reacquire(entry) orelse return;
-        defer dir.close(self.app.io);
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena.deinit();
-        var app = self.app;
-        app.alloc = arena.allocator();
-        try objects.report(app, dir, self.now, self.generations);
-    }
-
-    fn sweep(self: *Sweep, compiler: Str, entries: []Entry) !void {
+    fn sweep(self: *Sweep, entries: []const Entry) !void {
         if (self.mode == .stats) {
-            var recent: u64 = 0;
+            var recent_bytes: u64 = 0;
             var versions: std.StringHashMapUnmanaged(void) = .empty;
             for (entries) |entry| {
                 try versions.put(self.app.alloc, entry.info.version, {});
-                if (self.now - entry.info.used.toSeconds() < c.day) recent += entry.bytes;
+                if (self.now - entry.info.used.toSeconds() < c.day) recent_bytes += entry.bytes;
                 const share = c.percent(entry.bytes, self.total);
                 const idle = @divTrunc(@max(0, self.now - entry.info.used.toSeconds()), c.hour);
                 try self.app.print("{d:>9.1} MiB  {d:>5.1}%  {d}h idle  Zig {s}  {s}\n", .{
                     c.sizeMiB(entry.bytes), share, idle, entry.info.version, entry.info.label,
                 });
                 if (entry.trace) |t| try t.report(self.app) else try self.app.print("  Invalid trace data\n", .{});
-                if (self.needsSpace() and manifest.supported(entry.info.version)) {
-                    self.reportObjects(entry) catch |err| if (err != error.FileNotFound) {
-                        try self.app.print("  Object breakdown unavailable ({s})\n", .{@errorName(err)});
-                    };
-                }
             }
             try self.app.print("Managed caches: {d}. Zig versions: {d}. Used within 24h: {d:.1} MiB. Idle 24h or more: {d:.1} MiB.\n", .{
-                entries.len, versions.count(), c.sizeMiB(recent), c.sizeMiB(self.total - recent),
+                entries.len, versions.count(), c.sizeMiB(recent_bytes), c.sizeMiB(self.total - recent_bytes),
             });
         } else {
-            for (entries) |*entry| {
-                if (self.explain) try self.app.print("Project {s}  Zig {s}\n", .{ entry.info.label, entry.info.version });
-                if (self.now - entry.info.used.toSeconds() >= 7 * c.day) {
-                    try self.evict(entry.*, false);
-                    entry.bytes = 0;
-                } else if (self.needsSpace() and self.now - entry.info.used.toSeconds() >= c.hour and
-                    temporary.vanished(self.app, entry.info.label))
-                {
-                    try self.evict(entry.*, true);
-                    entry.bytes = 0;
-                } else if (manifest.supported(compiler) and c.eq(entry.info.version, compiler)) {
-                    try self.trim(entry);
-                } else {
-                    self.metrics.unsupported_projects += 1;
-                    if (self.explain) try self.app.print("  Skip object analysis: compiler mismatch\n", .{});
-                }
-            }
-            // The opt-in disk reserve alone can justify early whole-project
-            // eviction. Stop once it is met, even if the store is over budget.
-            for (entries) |entry| {
-                if (self.removed >= self.shortfall) break;
-                if (entry.bytes == 0) continue;
-                if (self.now - entry.info.used.toSeconds() >= c.hour) {
-                    try self.evict(entry, false);
-                } else if (self.explain) try self.app.print("Keep project {s}  used within the last hour\n", .{entry.info.label});
-            }
+            for (entries) |entry| try self.collect(entry);
         }
         if (self.mode == .automatic) return;
-        if (self.explain and self.metrics.pending_orphans > 0) {
-            try self.app.print("Awaiting confirmation: {d} pairs ({d:.1} MiB).{s}\n", .{
-                self.metrics.pending_orphans,
-                c.sizeMiB(self.metrics.pending_bytes),
-                if (self.mode == .preview) " Preview does not start the 2h observation period." else "",
-            });
-        }
         if (self.mode != .stats) try self.app.print("{s}: {d:.1} MiB. ", .{
             if (self.mode == .preview) "Preview" else "Removed", c.sizeMiB(self.removed),
         });
@@ -436,21 +321,14 @@ const Sweep = struct {
         }
         if (self.total > self.limit) {
             try self.app.print("Over budget by {d:.1} MiB.\n", .{c.sizeMiB(self.total - self.limit)});
-            if (self.mode != .stats) try self.app.print("The size budget alone never removes an existing project cache.\n", .{});
         }
     }
 };
 
-pub fn run(app: c.App, mode: Mode, compiler: Str, explain: bool) !void {
+pub fn run(app: c.App, mode: Mode, explain: bool) !void {
     if (mode != .stats) try @import("cache_paths.zig").check(app, null, &.{});
-    const generations = try app.generations();
     const limit = try app.limit();
     const minimum = try disk.reserve(app);
-    var space = disk.Space{ .minimum = minimum, .free = null };
-    if (mode != .automatic and (mode == .stats or explain or minimum > 0)) {
-        space = disk.Space.measure(app, minimum);
-        try space.report(app);
-    }
     const root = Dir.cwd().openDir(app.io, app.root, c.open_options) catch |err| switch (err) {
         error.FileNotFound => return app.print("No managed caches in {s}.\n", .{app.root}),
         else => return err,
@@ -465,18 +343,22 @@ pub fn run(app: c.App, mode: Mode, compiler: Str, explain: bool) !void {
     if (mode == .automatic) {
         action = try schedule.decide(app, root, mode.automatic.policy, now, mode.automatic.started);
         if (action == .off or action == .wait) return;
-        if (minimum > 0) space = disk.Space.measure(app, minimum);
     }
-    var collector = Sweep{ .app = app, .mode = mode, .explain = explain, .root = root, .now = now, .limit = limit, .generations = generations, .shortfall = space.shortfall() };
+    const space = if (minimum == 0 and mode == .automatic)
+        disk.Space{ .minimum = 0, .free = null }
+    else
+        disk.Space.measure(app, minimum);
+    if (mode != .automatic) try space.report(app);
+    var collector = Sweep{ .app = app, .mode = mode, .explain = explain, .root = root, .now = now, .limit = limit, .minimum = minimum, .shortfall = space.shortfall() };
     const start = std.Io.Timestamp.now(app.io, .awake);
     const entries = try collector.inventory();
     // Reuse the locked inventory when a pressure check needs a full sweep.
-    if (action == .probe and !collector.needsSpace()) return schedule.record(app, root, null);
+    if (action == .probe and collector.total <= limit and collector.shortfall == 0) return schedule.record(app, root, null);
     const before = collector.total;
-    try collector.sweep(compiler, entries);
+    try collector.sweep(entries);
     if (mode == .stats) try schedule.report(app, root, now);
-    if (mode == .preview and space.shortfall() > collector.removed)
-        try app.print("Estimated remaining shortfall: {d:.1} MiB. Protected caches retained.\n", .{c.sizeMiB(space.shortfall() - collector.removed)});
+    if (mode == .preview and collector.shortfall > 0)
+        try app.print("Estimated remaining shortfall: {d:.1} MiB. Based on logical sizes.\n", .{c.sizeMiB(collector.shortfall)});
     if (mode == .apply and space.shortfall() > 0) {
         try app.print("After GC. ", .{});
         try disk.Space.measure(app, minimum).report(app);
@@ -495,10 +377,37 @@ pub fn run(app: c.App, mode: Mode, compiler: Str, explain: bool) !void {
 }
 
 test "LRU sorts oldest projects first with a stable tie breaker" {
-    const entry: Entry = .{ .key = @splat('a'), .bytes = 1, .info = .{ .name = "a", .version = "0.17.1", .used = .fromNanoseconds(10), .label = "a" } };
+    const entry: Entry = .{ .key = @splat('a'), .bytes = 1, .inode = 1, .info = .{ .name = "a", .version = "0.17.1", .used = .fromNanoseconds(10), .label = "a" } };
     var other = entry;
     other.key = @splat('b');
     try std.testing.expect(Entry.older({}, entry, other));
     other.info.used = .fromNanoseconds(1);
     try std.testing.expect(Entry.older({}, other, entry));
+}
+
+test "ordinary pressure respects 6h of use and 7d expiry is unconditional" {
+    const item: Entry = .{ .key = @splat('a'), .inode = 1, .bytes = 9, .info = .{
+        .name = "a",
+        .version = "0.16.0",
+        .used = .fromNanoseconds(0),
+        .label = "a",
+    } };
+    try std.testing.expectEqual(Decision.recent_use, item.decide(recent - 1, 10, 11, false));
+    try std.testing.expectEqual(Decision.budget, item.decide(recent, 10, 11, false));
+    try std.testing.expectEqual(Decision.within_budget, item.decide(7 * c.day - 1, 10, 10, false));
+    try std.testing.expectEqual(Decision.expired, item.decide(7 * c.day, 10, 9, false));
+}
+
+test "emergency pressure overrides both cold size and cooldown and stops when restored" {
+    var item: Entry = .{ .key = @splat('a'), .inode = 1, .bytes = 20, .cold = 10, .last_reset = 0, .info = .{
+        .name = "a",
+        .version = "0.17.1",
+        .used = .fromNanoseconds(0),
+        .label = "a",
+    } };
+    try std.testing.expectEqual(Decision.low_space, item.decide(1, 10, 20, true));
+    try std.testing.expectEqual(Decision.cooldown, item.decide(recent - 1, 10, 20, false));
+    try std.testing.expectEqual(Decision.cold_build, item.decide(recent, 10, 20, false));
+    item.bytes += 1;
+    try std.testing.expectEqual(Decision.oversized, item.decide(recent, 10, 21, false));
 }

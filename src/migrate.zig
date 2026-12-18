@@ -11,7 +11,7 @@ const Dir = c.Dir;
 const Str = c.Str;
 const native = ".zig-cache";
 const managed = "local";
-const indexes = [_]Str{ @import("history.zig").filename, @import("usage.zig").filename, @import("reclaim.zig").filename };
+const indexes = [_]Str{ ".zig-cache-history-v1", @import("usage.zig").filename, ".zig-cache-reclaim-v1" };
 
 pub const Direction = enum { adopt, restore };
 
@@ -76,7 +76,7 @@ fn validate(app: c.App, cache: Dir, locks: *manifest.Locks) !Inventory {
             (!c.isHash(hash) and !(c.eq(group, "h") and c.eq(hash, "timestamp")))) return error.UnsafeCacheLayout;
     }
     if (bytes == 0) return error.EmptyCache;
-    const snapshot = try manifest.Snapshot.forMove(app, cache, locks);
+    const snapshot = try manifest.Snapshot.inspect(app, cache, locks);
     const objects = try cache.openDir(app.io, "o", c.open_options);
     defer objects.close(app.io);
     var iter = objects.iterate();
@@ -159,7 +159,7 @@ fn migrate(app: c.App, compiler: Str, direction: Direction, apply: bool, path: S
         const info = try validate(app, cache, &locks);
         bytes = info.bytes + temp.bytes;
         if (temp.items.items.len > 0) try app.print("Preserve {d} temporary object{s} ({d:.2} MiB) during adoption.\n", .{ temp.items.items.len, if (temp.items.items.len == 1) "" else "s", c.sizeMiB(temp.bytes) });
-        if (info.empty > 0) try app.print("Found {d} empty manifest{s}. Affected outputs will be protected.\n", .{ info.empty, if (info.empty == 1) "" else "s" });
+        if (info.empty > 0) try app.print("Found {d} empty manifest{s}. The cache will move intact.\n", .{ info.empty, if (info.empty == 1) "" else "s" });
     } else {
         const saved = (try index.read(app, entry.?, store.origin)) orelse return error.NotAdopted;
         if (!c.eq(saved, origin)) return error.NotAdopted;
