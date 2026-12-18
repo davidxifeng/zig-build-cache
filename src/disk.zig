@@ -16,7 +16,7 @@ const Volume = struct {
     free: u64,
 
     fn defaultReserve(self: Volume) u64 {
-        return @min(self.total / 50, 8192 * c.mib);
+        return @min(self.total / 50, 2048 * c.mib);
     }
 };
 
@@ -89,7 +89,7 @@ pub const Space = struct {
         if (self.free) |free| {
             try app.print("{d:.1} MiB available", .{c.sizeMiB(free)});
         } else try app.print("available space unknown, pressure disabled", .{});
-        if (self.automatic) try app.print(", automatic reserve (2%, max 8192 MiB)", .{});
+        if (self.automatic) try app.print(", automatic reserve (2%, max 2048 MiB)", .{});
         if (self.automatic and self.free == null) return app.print("\n", .{});
         if (self.minimum == 0) return app.print(", reserve off\n", .{});
         try app.print(", reserve {d} MiB", .{self.minimum / c.mib});
@@ -112,9 +112,9 @@ test "unknown or sufficient free space cannot trigger pressure" {
     try std.testing.expectEqual(20, (Space{ .minimum = 100, .free = 80 }).shortfall());
 }
 
-test "default reserve follows capacity up to eight GiB" {
+test "default reserve follows capacity up to two GiB" {
     const small = try parse("header\nfs 102400 100 102300 1% /");
     try std.testing.expectEqual(2 * c.mib, small.defaultReserve());
     const big = Volume{ .total = 1024 * 1024 * c.mib, .free = 0 };
-    try std.testing.expectEqual(8192 * c.mib, big.defaultReserve());
+    try std.testing.expectEqual(2048 * c.mib, big.defaultReserve());
 }

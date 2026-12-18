@@ -246,11 +246,11 @@ zig-cache gc --apply --explain   # check again and apply
 | --- | --- |
 | Busy project or unverified owner | Always skip. Estimates for busy projects are excluded from the budget. |
 | Idle for at least 7 days | Expire even if the store is under budget. |
-| Free space below the reserve | Evict least recently used projects first, including recent builds and resets if necessary. |
+| Free space below the reserve | Evict least recently used projects idle for at least 6 hours, even when the store is under budget. Stop once free space meets the reserve. |
 | Total exceeds `ZCACHE_MAX_MIB` (default 2 GiB) | Evict least recently used projects idle for at least 6 hours. Stop when within budget. |
 | One project exceeds the entire budget | Allow a reset once the build lock is released, even for a recent project. Limit ordinary resets to once per project per 6 hours. |
 
-**The budget is a soft limit.** The wrapper measures a successful build that started with a newly created cache. If this cold build alone reaches the budget, a recent project or the last remaining project can grow by another full budget before a size reset. For example, with a 2 GiB budget and a 3 GiB cold build, the single-project reset triggers above 5 GiB. When projects compete for space, projects idle for 6 hours remain eligible for LRU eviction. Low disk space and seven-day expiry take precedence.
+**The budget is a soft limit.** The wrapper measures a successful build that started with a newly created cache. If this cold build alone reaches the budget, a recent project or the last remaining project can grow by another full budget before a size reset. For example, with a 2 GiB budget and a 3 GiB cold build, the single-project reset triggers above 5 GiB. When projects compete for space or disk space is below the reserve, projects idle for 6 hours remain eligible for LRU eviction. Seven-day expiry always takes precedence.
 
 Builds hold a shared project lock. GC takes an exclusive lock and verifies the owner, directory name, last use and identity of `local/`. It atomically renames `local/` to `.removing` before deleting the tree. If interrupted, a later sweep checks the detached directory's identity before resuming. The project directory and `owner` remain in place so all builds use the same lock.
 
@@ -258,7 +258,7 @@ Managed GC works without invoking Zig or parsing manifests, binaries, source fil
 
 ### Reserve free disk space
 
-The default target is **2% of the managed volume's capacity, capped at 8 GiB**. Set `ZCACHE_MIN_FREE_MIB` to a fixed target or use `0` to disable this rule. A preview estimates the shortfall using logical sizes. Under disk pressure GC checks `/bin/df -Pk` after each deletion and stops emergency eviction once the reserve is met. If the volume cannot be measured, only the size and expiry policies apply.
+The default target is **2% of the managed volume's capacity, capped at 2 GiB**. Set `ZCACHE_MIN_FREE_MIB` to a fixed target or use `0` to disable this rule. A preview estimates the shortfall using logical sizes. Under disk pressure GC checks `/bin/df -Pk` after each deletion and stops low-space eviction once the reserve is met. Projects used within the last 6 hours stay protected unless a single project exceeds `ZCACHE_MAX_MIB` and is eligible for an oversized reset. If the volume cannot be measured, only the size and expiry policies apply.
 
 ```sh
 ZCACHE_MIN_FREE_MIB=4096 zig-cache gc --explain
@@ -297,7 +297,7 @@ Successful traces record local `o/<hash>` directories reported by Zig. `stats` s
 | `ZCACHE_EXISTING` | `managed` | Use `preserve` to keep populated native caches in use until a managed directory exists. |
 | `ZCACHE_AUTO_GC` | `auto` | `auto` checks periodically, `always` attempts a sweep after each successful build, `off` allows manual GC only. |
 | `ZCACHE_MAX_MIB` | `2048` | Positive integer budget across managed local caches. |
-| `ZCACHE_MIN_FREE_MIB` | 2% of capacity, max 8 GiB | Set a fixed free-space target in MiB. Zero disables disk pressure. |
+| `ZCACHE_MIN_FREE_MIB` | 2% of capacity, max 2 GiB | Set a fixed free-space target in MiB. Zero disables disk pressure. |
 | `ZCACHE_WORKTREES` | `0` | Set to `1` to share across trusted Git worktrees. |
 | `ZCACHE_ZIG` | `zig` on PATH | Absolute path to a specific compiler. |
 

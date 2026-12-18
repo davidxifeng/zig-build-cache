@@ -15,7 +15,7 @@ const disk = @import("disk.zig");
 const gc = @import("gc.zig");
 const schedule = @import("schedule.zig");
 const Str = c.Str;
-const version = "0.20.0";
+const version = "0.20.1";
 const help = "zig-cache " ++ version ++
     \\  |  Manage local Zig build caches
     \\
@@ -37,7 +37,7 @@ const help = "zig-cache " ++ version ++
     \\
     \\Also wraps test, run, build-exe, build-lib, build-obj and test-obj.
     \\ZCACHE_MAX_MIB=2048  ZCACHE_WORKTREES=0
-    \\ZCACHE_MIN_FREE_MIB defaults to 2% of capacity (max 8 GiB). Set to 0 to disable.
+    \\ZCACHE_MIN_FREE_MIB defaults to 2% of capacity (max 2 GiB). Set to 0 to disable.
     \\ZCACHE_HOME=~/.cache/zig/projects  ZIG_GLOBAL_CACHE_DIR=~/.cache/zig/global
     \\ZCACHE_AUTO_GC=auto|always|off  ZCACHE_EXISTING=managed|preserve
     \\

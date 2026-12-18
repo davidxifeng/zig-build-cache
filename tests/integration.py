@@ -1439,9 +1439,9 @@ echo "$ZIG_LOCAL_CACHE_DIR"
         self.assertIn("Used within 24h: 3.0 MiB. Idle 24h or more: 1.0 MiB", output)
         self.assertIn("reserve off", output)
 
-    def test_disk_reserve_bypasses_recent_use_but_respects_locks(self):
+    def test_disk_reserve_respects_locks_and_recent_use(self):
         del self.env["ZCACHE_MIN_FREE_MIB"]
-        self.assertIn("automatic reserve (2%, max 8192 MiB)", self.cli("doctor"))
+        self.assertIn("automatic reserve (2%, max 2048 MiB)", self.cli("doctor"))
         self.env["ZCACHE_MIN_FREE_MIB"] = "0"
         high = {"ZCACHE_MIN_FREE_MIB": "1073741824"}
         for bad in ("-1", "0.5", "", "18446744073709551615"):
@@ -1460,32 +1460,34 @@ echo "$ZIG_LOCAL_CACHE_DIR"
             fcntl.flock(fd, fcntl.LOCK_SH)
             preview = self.cli("gc", "--explain", **high)
             self.assertIn("low disk space", preview)
+            self.assertIn("used within 6h", preview)
             self.assertIn("Estimated remaining shortfall", preview)
-            self.assertIn("Would remove", preview)
+            self.assertEqual(preview.count("Would remove"), 1)
             self.assertTrue(cold.exists())
             result = self.cli("gc", "--apply", **high)
             self.assertIn("After GC. Managed volume", result)
             self.assertFalse(cold.exists())
-            self.assertTrue(locked.exists())
-            self.assertFalse(recent.exists())
-            self.assertLess(result.index("/cold"), result.index("/recent"))
+            self.assertTrue(locked.exists() and recent.exists())
         finally:
             os.close(fd)
 
     def test_sparse_cache_does_not_satisfy_a_real_disk_shortfall(self):
         # A sparse 9.7 GB project has a large logical size but frees very
         # few actual blocks. Only the preview may stop after this project.
-        old, new = [self.register(n) for n in ("large", "small")]
+        old, idle, recent = [self.register(n) for n in ("large", "idle", "recent")]
         payload(old, 9_700_000_000)
-        payload(new, 4096)
+        payload(idle, 4096)
+        payload(recent, 4096)
         age(old.parent, DAY)
+        age(idle.parent, 7 * 3600)
         available = shutil.disk_usage(self.store).free // 1024**2
         env = dict(ZCACHE_MAX_MIB="16384", ZCACHE_MIN_FREE_MIB=str(available + 4096))
         preview = self.cli("gc", "--explain", **env)
         self.assertEqual(preview.count("Would remove"), 1)
-        self.assertTrue(old.exists() and new.exists())
+        self.assertTrue(old.exists() and idle.exists() and recent.exists())
         result = self.cli("gc", "--apply", **env)
-        self.assertFalse(old.exists() or new.exists())
+        self.assertFalse(old.exists() or idle.exists())
+        self.assertTrue(recent.exists())
         self.assertIn("shortfall", result.split("After GC.")[-1])
 
     def test_oversized_caches_from_other_zig_versions_use_the_same_budget(self):
@@ -1517,18 +1519,20 @@ echo "$ZIG_LOCAL_CACHE_DIR"
         finally:
             os.close(fd)
         self.cli("gc", "--apply", ZCACHE_MIN_FREE_MIB="1073741824")
-        self.assertFalse(trash.exists() or local.exists())
+        self.assertFalse(trash.exists())
+        self.assertTrue(local.exists())
 
     def test_pressure_shortens_only_the_successful_build_cooldown(self):
         cold, recent = [self.register(n) for n in ("cold", "recent")]
         (cold / "data").write_text("old")
+        payload(recent, 250_000)
         age(cold.parent, 2 * DAY)
         self.env["ZCACHE_MIN_FREE_MIB"] = "1073741824"
         self.register("recent")
-        self.assertTrue(cold.exists())
+        self.assertTrue(cold.exists() and recent.exists())
         age(self.store / ".last-gc", 600)
         self.cli("build", cwd=self.base / "recent", STATUS="23", status=23)
-        self.assertTrue(cold.exists())
+        self.assertTrue(cold.exists() and recent.exists())
         self.register("recent")
         self.assertFalse(cold.exists())
         self.assertTrue(recent.exists())

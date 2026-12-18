@@ -85,9 +85,8 @@ const Entry = struct {
         const idle = now - self.info.used.toSeconds();
         if (idle >= 7 * c.day) return .expired;
         if (self.bytes == 0) return .within_budget;
-        if (low) return .low_space;
-        if (total <= limit) return .within_budget;
-        if (idle >= recent and total > self.bytes) return .budget;
+        if (!low and total <= limit) return .within_budget;
+        if (idle >= recent and (low or total > self.bytes)) return if (low) .low_space else .budget;
         if (self.bytes <= limit) return .recent_use;
         if (self.last_reset) |stamp| {
             if (stamp <= now and now - stamp < recent) return .cooldown;
@@ -398,16 +397,25 @@ test "ordinary pressure respects 6h of use and 7d expiry is unconditional" {
     try std.testing.expectEqual(Decision.expired, item.decide(7 * c.day, 10, 9, false));
 }
 
-test "emergency pressure overrides both cold size and cooldown and stops when restored" {
-    var item: Entry = .{ .key = @splat('a'), .inode = 1, .bytes = 20, .cold = 10, .last_reset = 0, .info = .{
+test "low disk space evicts idle caches while protecting recent use, cooldown and cold builds" {
+    var item: Entry = .{ .key = @splat('a'), .inode = 1, .bytes = 9, .info = .{
         .name = "a",
         .version = "0.17.1",
         .used = .fromNanoseconds(0),
         .label = "a",
     } };
-    try std.testing.expectEqual(Decision.low_space, item.decide(1, 10, 20, true));
+    try std.testing.expectEqual(Decision.recent_use, item.decide(recent - 1, 10, 9, true));
+    try std.testing.expectEqual(Decision.low_space, item.decide(recent, 10, 9, true));
+    item.bytes = 20;
+    item.cold = 10;
+    item.last_reset = 0;
+    try std.testing.expectEqual(Decision.cooldown, item.decide(recent - 1, 10, 20, true));
+    try std.testing.expectEqual(Decision.low_space, item.decide(recent, 10, 20, true));
     try std.testing.expectEqual(Decision.cooldown, item.decide(recent - 1, 10, 20, false));
     try std.testing.expectEqual(Decision.cold_build, item.decide(recent, 10, 20, false));
+    item.last_reset = null;
+    try std.testing.expectEqual(Decision.cold_build, item.decide(recent - 1, 10, 20, true));
     item.bytes += 1;
+    try std.testing.expectEqual(Decision.oversized, item.decide(recent - 1, 10, 21, true));
     try std.testing.expectEqual(Decision.oversized, item.decide(recent, 10, 21, false));
 }
