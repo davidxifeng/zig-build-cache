@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [MIT](LICENSE)
 
-Keep Zig's local build caches under one disk budget. Run `zig-cache build` in any project or [set up ordinary `zig build` across projects](#use-ordinary-zig-build-across-projects). The wrapper gives Zig a private cache, leaves installed files in `zig-out`, and periodically evicts entire project caches after successful builds.
+Keep Zig's local build caches under one disk budget. Run `zig-cache build` in any project or [set up ordinary `zig build` across projects](#use-ordinary-zig-build-across-projects). The wrapper gives Zig a private cache, leaves installed files in `zig-out`, prunes superseded `o/<hash>` outputs on matching Zig versions, and periodically evicts entire project caches after successful builds.
 
 One native executable. No daemon, shell edits, or replacement compiler. Built and tested on Apple Silicon with Zig 0.17.1. Linux is also a CI target.
 
@@ -21,7 +21,7 @@ Homebrew installs Zig as a dependency and manages the wrapper. Installation leav
 
 Check `type -a zig-cache` for older copies. Project shims can call or link to the stable `$(brew --prefix)/bin/zig-cache` path. Avoid versioned Cellar paths. For a mise project verify the effective version and paths with `mise exec -- zig-cache doctor .`.
 
-Project GC works independently of the Zig manifest format. Adoption, tracing and manual global GC still require Zig 0.17.1. Check manifest support in `doctor`. Set `ZCACHE_ZIG` to the absolute path of a matching compiler if needed.
+Project GC works independently of the Zig manifest format. Pruning unreferenced local `o/` outputs, adoption, tracing and manual global GC require Zig 0.17.1. Check manifest support in `doctor`. Set `ZCACHE_ZIG` to the absolute path of a matching compiler if needed.
 
 ### Build from source
 
@@ -234,7 +234,9 @@ zig-cache global gc --reclaim-mib 32                    # separate preview for Z
 
 ## What gets collected
 
-**GC removes a project's entire managed `local/` directory.** Keep only reproducible data there. This includes adopted caches and caches shared across worktrees. Zig recreates the cache on the next build. Source files, `zig-out`, native project `.zig-cache` directories, global caches and downloaded dependencies stay outside managed GC.
+**GC prunes unreferenced `o/<hash>` outputs first, then evicts whole `local/` directories when needed.** Keep only reproducible data there. This includes adopted caches and caches shared across worktrees. Zig recreates evicted caches on the next build. Source files, `zig-out`, native project `.zig-cache` directories, global caches and downloaded dependencies stay outside managed GC.
+
+- **Automatic unreferenced `o/` pruning (Zig 0.17.1):** When `ZCACHE_AUTO_GC` is not `off`, each successful build checks that project's `h/` manifests under an exclusive project lock and removes `o/<hash>` directories that no manifest references anymore, so repeated source edits do not accumulate dead executables and object files. `gc` runs the same pass across all matching projects before evaluating whole-project eviction. Empty manifests still protect their own input keys; directories containing symlinks, hard links or active locks are kept. Projects built with other Zig versions skip this pass and still use whole-project GC.
 
 ```sh
 zig-cache stats                  # sizes, busy projects and the last automatic sweep
@@ -254,7 +256,7 @@ zig-cache gc --apply --explain   # check again and apply
 
 Builds hold a shared project lock. GC takes an exclusive lock and verifies the owner, directory name, last use and identity of `local/`. It atomically renames `local/` to `.removing` before deleting the tree. If interrupted, a later sweep checks the detached directory's identity before resuming. The project directory and `owner` remain in place so all builds use the same lock.
 
-Managed GC works without invoking Zig or parsing manifests, binaries, source files or generation indexes. `ZCACHE_KEEP_GENERATIONS` is ignored. Legacy indexes disappear with the cache, with no migration required.
+Whole-project GC works without invoking Zig or parsing manifests, binaries, source files or generation indexes. `ZCACHE_KEEP_GENERATIONS` is ignored. Legacy indexes disappear with the cache, with no migration required.
 
 ### Reserve free disk space
 

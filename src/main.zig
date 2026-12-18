@@ -15,7 +15,7 @@ const disk = @import("disk.zig");
 const gc = @import("gc.zig");
 const schedule = @import("schedule.zig");
 const Str = c.Str;
-const version = "0.20.1";
+const version = "0.21.0";
 const help = "zig-cache " ++ version ++
     \\  |  Manage local Zig build caches
     \\
@@ -119,9 +119,14 @@ fn invoke(app: c.App, args: []const Str, tracing: bool) !u8 {
         .signal => |sig| @intCast(128 + @backingInt(sig)),
         else => 1,
     };
-    if (code == 0 and policy != .off) gc.run(app, .{ .automatic = .{ .policy = policy, .started = started } }, false) catch |err| {
-        std.log.warn("automatic GC skipped ({s})", .{@errorName(err)});
-    };
+    if (code == 0 and policy != .off) {
+        if (manifest.supported(compiler)) gc.pruneProject(app, desc) catch |err| {
+            std.log.warn("orphan prune skipped ({s})", .{@errorName(err)});
+        };
+        gc.run(app, .{ .automatic = .{ .policy = policy, .started = started } }, false) catch |err| {
+            std.log.warn("automatic GC skipped ({s})", .{@errorName(err)});
+        };
+    }
     return code;
 }
 
@@ -185,7 +190,7 @@ fn command(app: c.App, args: []const Str) !u8 {
     } else if (c.eq(args[0], "doctor") and args.len <= 2) {
         try cache_paths.check(app, null, &.{});
         const ver = try app.version();
-        try app.print("zig-cache {s}\nZig {s} ({s})\nManaged root: {s}\nBudget: {d} MiB\nProject GC: expire after 7 days, budget LRU after 6h, oversized reset at most once per 6h\nWorktree sharing: {s}\nManifest inspection: {s}\n", .{
+        try app.print("zig-cache {s}\nZig {s} ({s})\nManaged root: {s}\nBudget: {d} MiB\nProject GC: prune unreferenced o/ on matching Zig, expire after 7 days, budget LRU after 6h, oversized reset at most once per 6h\nWorktree sharing: {s}\nManifest inspection: {s}\n", .{
             version,
             ver,
             app.zig,

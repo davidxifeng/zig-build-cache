@@ -2,9 +2,95 @@
 const std = @import("std");
 const c = @import("common.zig");
 const manifest = @import("manifest.zig");
+const store = @import("store.zig");
 const Str = c.Str;
 const Hash = manifest.Hash;
 const discovery = @import("discovery.zig");
+
+pub const Prune = struct {
+    count: usize = 0,
+    bytes: u64 = 0,
+};
+
+const Orphan = struct {
+    bytes: u64,
+    inode: std.Io.File.INode,
+};
+
+fn inspectOrphan(app: c.App, objects: c.Dir, key: Hash) !?Orphan {
+    const dir = objects.openDir(app.io, &key, c.open_options) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return null,
+        else => return err,
+    };
+    defer dir.close(app.io);
+    if (!try store.lockFile(dir).tryLock(app.io, .exclusive)) return null;
+    const inode = (try dir.stat(app.io)).inode;
+    var bytes: u64 = 0;
+    var walker = try dir.walkSelectively(app.alloc);
+    defer walker.deinit();
+    while (try walker.next(app.io)) |entry| {
+        if (entry.kind == .directory) {
+            try walker.enter(app.io, entry);
+            continue;
+        }
+        if (entry.kind != .file) return null;
+        const st = try entry.dir.statFile(app.io, entry.basename, .{ .follow_symlinks = false });
+        if (st.kind != .file or st.nlink != 1) return null;
+        bytes += st.size;
+    }
+    return .{ .bytes = bytes, .inode = inode };
+}
+
+fn lessHash(_: void, a: Hash, b: Hash) bool {
+    return std.mem.lessThan(u8, &a, &b);
+}
+
+// Prune local o/<hash> directories that are no longer referenced by any
+// manifest in h/. Caller must hold an exclusive lock on the project entry.
+pub fn pruneOrphans(app: c.App, local: c.Dir, apply: bool, explain: bool) !Prune {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var scoped = app;
+    scoped.alloc = arena.allocator();
+    var locks: manifest.Locks = .{};
+    defer locks.release(scoped);
+    const snapshot = manifest.Snapshot.inspect(scoped, local, &locks) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        else => return .{},
+    };
+    const o = local.openDir(scoped.io, "o", c.open_options) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return .{},
+        else => return err,
+    };
+    defer o.close(scoped.io);
+    var keys: std.ArrayList(Hash) = .empty;
+    var iter = o.iterate();
+    while (try iter.next(scoped.io)) |entry| {
+        if (entry.kind != .directory or !c.isHash(entry.name)) continue;
+        const key = entry.name[0..32].*;
+        if (snapshot.isLive(key)) continue;
+        try keys.append(scoped.alloc, key);
+    }
+    std.mem.sort(Hash, keys.items, {}, lessHash);
+    var result: Prune = .{};
+    for (keys.items) |key| {
+        const info = (inspectOrphan(scoped, o, key) catch null) orelse {
+            if (explain) try app.print("  Keep o/{s}  busy or unsafe output\n", .{&key});
+            continue;
+        };
+        if (apply) {
+            const st = o.statFile(scoped.io, &key, .{ .follow_symlinks = false }) catch continue;
+            if (st.kind != .directory or st.inode != info.inode) continue;
+            o.deleteTree(scoped.io, &key) catch continue;
+        }
+        result.count += 1;
+        result.bytes += info.bytes;
+        if (explain) try app.print("  {s} o/{s}  {d:.1} MiB unreferenced\n", .{
+            if (apply) "Prune" else "Would prune", &key, c.sizeMiB(info.bytes),
+        });
+    }
+    return result;
+}
 
 fn flatSize(app: c.App, objects: c.Dir, key: Hash) !?u64 {
     const dir = try objects.openDir(app.io, &key, c.open_options);

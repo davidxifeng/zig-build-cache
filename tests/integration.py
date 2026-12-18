@@ -1617,11 +1617,63 @@ echo "$ZIG_LOCAL_CACHE_DIR"
         before = usage.read_bytes()
         self.assertNotIn("Would remove", self.cli("gc"))
         self.assertEqual(before, usage.read_bytes())
-        for key in (first, second, third, fourth):
-            self.assertTrue((local / "o" / key).exists())
+        for key in (first, second, third):
+            self.assertFalse((local / "o" / key).exists())
+        self.assertTrue((local / "o" / fourth).exists())
         payload(local, 3 * 1024**2)
         self.cli("gc", "--apply", ZCACHE_MAX_MIB="1")
         self.assertFalse(local.exists())
+
+    def test_orphan_output_pruning_protects_live_empty_and_links_and_avoids_lru_eviction(self):
+        other, active = [self.register(n) for n in ("other", "active")]
+        payload(other, 700_000)
+        age(other.parent, 8 * 3600)
+        # Complete no-input manifest h/a..a protects o/a..a; 0-byte h/b..b protects o/b..b.
+        (active / "h").mkdir()
+        (active / "h" / ("a" * 32)).write_bytes(b"\0")
+        (active / "h" / ("b" * 32)).touch()
+        live = active / "o" / ("a" * 32)
+        empty_key = active / "o" / ("b" * 32)
+        orphan = active / "o" / ("c" * 32)
+        linked = active / "o" / ("d" * 32)
+        for d in (live, empty_key, orphan, linked):
+            d.mkdir(parents=True)
+        payload(live, 200_000)
+        payload(empty_key, 10_000)
+        payload(orphan, 700_000)
+        outside = self.base / "outside"
+        outside.mkdir()
+        sentinel = outside / "keep"
+        sentinel.touch()
+        (linked / "escape").symlink_to(sentinel)
+        self.env["ZCACHE_MAX_MIB"] = "1"
+        preview = self.cli("gc", "--explain")
+        self.assertIn(f"Would prune o/{'c' * 32}", preview)
+        self.assertIn(f"Keep o/{'d' * 32}", preview)
+        self.assertNotIn("Would remove", preview)
+        self.assertTrue(orphan.exists() and other.exists())
+        result = self.cli("gc", "--apply", "--explain")
+        self.assertIn("Pruned", result)
+        self.assertNotIn("Removed ", result)
+        self.assertFalse(orphan.exists())
+        self.assertTrue(live.exists() and empty_key.exists() and linked.exists())
+        self.assertTrue(sentinel.exists() and other.exists())
+
+    def test_repeated_builds_prune_superseded_outputs_and_stay_warm(self):
+        repo = self.base / "edits"
+        repo.mkdir()
+        subprocess.run(["zig", "init"], cwd=repo, env=self.env, check=True, capture_output=True)
+        src = repo / "src/main.zig"
+        seen = []
+        for tag in ("one", "two", "three"):
+            src.write_text('pub fn main() void { @import("std").debug.print("' + tag + '", .{}); }\n')
+            self.cli("build", cwd=repo, real=True)
+            local = next(self.store.glob("*/local"))
+            exes = [p.parent.name for p in (local / "o").glob("*/edits")]
+            self.assertEqual(len(exes), 1)
+            seen.append(exes[0])
+        self.assertEqual(len(set(seen)), 3)
+        self.assertRegex(self.cli("build", "--summary", "all", cwd=repo, real=True), r"compile exe edits .*cached")
 
     def test_real_build_worktree_reset_and_warm_rebuild(self):
         self.env.update(ZCACHE_MAX_MIB="1", ZCACHE_WORKTREES="1")

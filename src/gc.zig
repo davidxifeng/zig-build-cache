@@ -4,6 +4,8 @@ const std = @import("std");
 const c = @import("common.zig");
 const disk = @import("disk.zig");
 const index = @import("index.zig");
+const manifest = @import("manifest.zig");
+const objects = @import("objects.zig");
 const schedule = @import("schedule.zig");
 const store = @import("store.zig");
 const usage = @import("usage.zig");
@@ -72,6 +74,19 @@ const Decision = enum {
     }
 };
 
+// Immediately prune unreferenced local o/<hash> directories for a single
+// project after a successful build so repeated edits do not accumulate dead outputs.
+pub fn pruneProject(app: c.App, desc: store.Description) !void {
+    const dir = try store.openEntry(app, desc, false) orelse return;
+    defer dir.close(app.io);
+    if (!try store.lockFile(dir).tryLock(app.io, .exclusive)) return;
+    const info = store.verify(app, dir, desc.key) catch return;
+    if (!c.eq(info.name, desc.name) or !manifest.supported(info.version)) return;
+    const local = dir.openDir(app.io, "local", c.open_options) catch return;
+    defer local.close(app.io);
+    _ = try objects.pruneOrphans(app, local, true, false);
+}
+
 const Entry = struct {
     key: store.Key,
     info: store.Info,
@@ -80,6 +95,7 @@ const Entry = struct {
     cold: u64 = 0,
     last_reset: ?i64 = null,
     trace: ?usage.Summary = null,
+    skipped: bool = false,
 
     fn decide(self: Entry, now: i64, limit: u64, total: u64, low: bool) Decision {
         const idle = now - self.info.used.toSeconds();
@@ -279,7 +295,39 @@ const Sweep = struct {
         });
     }
 
-    fn sweep(self: *Sweep, entries: []const Entry) !void {
+    fn pruneEntry(self: *Sweep, entry: *Entry) !void {
+        const app = self.app;
+        if (self.now - entry.info.used.toSeconds() >= 7 * c.day) return;
+        if (entry.bytes == 0 or !manifest.supported(entry.info.version)) return;
+        const dir = try self.reacquire(entry.*) orelse {
+            entry.skipped = true;
+            return;
+        };
+        defer dir.close(app.io);
+        const local = dir.openDir(app.io, "local", c.open_options) catch return;
+        defer local.close(app.io);
+        const pruned = try objects.pruneOrphans(app, local, self.mode != .preview, self.explain);
+        if (pruned.count == 0) return;
+        const reclaimed = @min(entry.bytes, pruned.bytes);
+        entry.bytes -= reclaimed;
+        self.total -= reclaimed;
+        self.removed += reclaimed;
+        self.metrics.pruned_outputs += pruned.count;
+        if (self.mode == .preview) {
+            self.shortfall -|= reclaimed;
+        } else if (self.shortfall > 0) {
+            self.shortfall = disk.Space.measure(app, self.minimum).shortfall();
+        }
+        if (self.mode != .automatic) try app.print("{s} {d:.1} MiB  {s}  {d} unreferenced output{s}\n", .{
+            if (self.mode == .preview) "Would prune" else "Pruned",
+            c.sizeMiB(reclaimed),
+            entry.info.label,
+            pruned.count,
+            if (pruned.count == 1) "" else "s",
+        });
+    }
+
+    fn sweep(self: *Sweep, entries: []Entry) !void {
         if (self.mode == .stats) {
             var recent_bytes: u64 = 0;
             var versions: std.StringHashMapUnmanaged(void) = .empty;
@@ -297,7 +345,10 @@ const Sweep = struct {
                 entries.len, versions.count(), c.sizeMiB(recent_bytes), c.sizeMiB(self.total - recent_bytes),
             });
         } else {
-            for (entries) |entry| try self.collect(entry);
+            for (entries) |*entry| try self.pruneEntry(entry);
+            for (entries) |entry| {
+                if (!entry.skipped) try self.collect(entry);
+            }
         }
         if (self.mode == .automatic) return;
         if (self.mode != .stats) try self.app.print("{s}: {d:.1} MiB. ", .{

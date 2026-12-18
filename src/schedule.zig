@@ -13,6 +13,7 @@ const history_limit = 16;
 const max_log_bytes = 32 * 1024;
 pub const Metrics = struct {
     elapsed_ms: u64 = 0,
+    pruned_outputs: usize = 0,
     expired: usize = 0,
     budget: usize = 0,
     oversized: usize = 0,
@@ -21,8 +22,8 @@ pub const Metrics = struct {
     changed_projects: usize = 0,
 
     pub fn report(self: Metrics, app: c.App) !void {
-        try app.print("  Sweep took {d} ms. Projects removed: {d} expired, {d} LRU, {d} oversized, {d} low space. Skipped: {d} invalid, {d} changed.\n", .{
-            self.elapsed_ms, self.expired, self.budget, self.oversized, self.low_space, self.invalid_metadata, self.changed_projects,
+        try app.print("  Sweep took {d} ms. Pruned {d} unreferenced outputs. Projects removed: {d} expired, {d} LRU, {d} oversized, {d} low space. Skipped: {d} invalid, {d} changed.\n", .{
+            self.elapsed_ms, self.pruned_outputs, self.expired, self.budget, self.oversized, self.low_space, self.invalid_metadata, self.changed_projects,
         });
     }
 };

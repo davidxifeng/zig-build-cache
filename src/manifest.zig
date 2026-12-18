@@ -31,6 +31,11 @@ pub const Snapshot = struct {
     empty: usize = 0,
     complete: usize = 0,
     live: std.AutoHashMapUnmanaged(Hash, void) = .empty,
+    empty_keys: std.AutoHashMapUnmanaged(Hash, void) = .empty,
+
+    pub fn isLive(self: *const Snapshot, key: Hash) bool {
+        return self.live.contains(key) or self.empty_keys.contains(key);
+    }
 
     // Files in the manifest have their own content digests. These are NOT
     // output keys. Only record references in paths with an o/<hash> segment.
@@ -104,6 +109,7 @@ pub const Snapshot = struct {
             // miss. A single NUL is a valid, finalized no-input manifest.
             if (st.size == 0) {
                 snapshot.empty += 1;
+                try snapshot.empty_keys.put(app.alloc, entry.name[0..32].*, {});
                 continue;
             }
             try buffer.resize(app.alloc, @intCast(st.size));
