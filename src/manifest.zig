@@ -27,11 +27,20 @@ pub const Locks = struct {
     }
 };
 
+pub const Record = struct {
+    key: Hash,
+    output: Hash,
+    mtime: i128,
+    size: u64,
+    deps: []const Hash,
+};
+
 pub const Snapshot = struct {
     empty: usize = 0,
     complete: usize = 0,
     live: std.AutoHashMapUnmanaged(Hash, void) = .empty,
     empty_keys: std.AutoHashMapUnmanaged(Hash, void) = .empty,
+    records: std.ArrayList(Record) = .empty,
 
     pub fn isLive(self: *const Snapshot, key: Hash) bool {
         return self.live.contains(key) or self.empty_keys.contains(key);
@@ -40,10 +49,18 @@ pub const Snapshot = struct {
     // Files in the manifest have their own content digests. These are NOT
     // output keys. Only record references in paths with an o/<hash> segment.
     pub fn dependencies(self: *Snapshot, a: std.mem.Allocator, path: c.Str) !void {
+        try self.collectDependencies(a, path, null);
+    }
+
+    fn collectDependencies(self: *Snapshot, a: std.mem.Allocator, path: c.Str, out: ?*std.ArrayList(Hash)) !void {
         var parts = std.mem.tokenizeScalar(u8, path, '/');
         var under_o = false;
         while (parts.next()) |part| {
-            if (under_o and c.isHash(part)) try self.live.put(a, part[0..32].*, {});
+            if (under_o and c.isHash(part)) {
+                const dep = part[0..32].*;
+                try self.live.put(a, dep, {});
+                if (out) |list| try list.append(a, dep);
+            }
             under_o = c.eq(part, "o");
         }
     }
@@ -51,6 +68,10 @@ pub const Snapshot = struct {
     // Populate only path dependencies so callers can distinguish direct
     // ownership from a reference by another task.
     pub fn decode(self: *Snapshot, a: std.mem.Allocator, key: Hash, bytes: c.Str) !Hash {
+        return self.decodeDeps(a, key, bytes, null);
+    }
+
+    fn decodeDeps(self: *Snapshot, a: std.mem.Allocator, key: Hash, bytes: c.Str, out: ?*std.ArrayList(Hash)) !Hash {
         if (bytes.len == 0 or bytes[bytes.len - 1] != 0) return error.IncompleteManifest;
         var input: Cache.BinDigest = undefined;
         _ = try std.fmt.hexToBytes(&input, &key);
@@ -65,7 +86,7 @@ pub const Snapshot = struct {
             pos += File.sizeOf(path.len);
             if (pos >= bytes.len) return error.IncompleteManifest;
             hash.update(&file.digest);
-            try self.dependencies(a, path);
+            try self.collectDependencies(a, path, out);
         }
         var result: Cache.BinDigest = undefined;
         hash.final(&result);
@@ -73,14 +94,27 @@ pub const Snapshot = struct {
     }
 
     fn parse(self: *Snapshot, a: std.mem.Allocator, key: Hash, bytes: c.Str) !void {
-        const output = try self.decode(a, key, bytes);
+        _ = try self.parseRecord(a, key, bytes, null);
+    }
+
+    fn parseRecord(self: *Snapshot, a: std.mem.Allocator, key: Hash, bytes: c.Str, out: ?*std.ArrayList(Hash)) !Hash {
+        const output = try self.decodeDeps(a, key, bytes, out);
         self.complete += 1;
         try self.live.put(a, output, {});
         // Some steps use the input key directly.
         try self.live.put(a, key, {});
+        return output;
     }
 
     pub fn inspect(app: c.App, cache: c.Dir, locks: ?*Locks) !Snapshot {
+        return inspectMode(app, cache, locks, false);
+    }
+
+    pub fn inspectRecords(app: c.App, cache: c.Dir, locks: *Locks) !Snapshot {
+        return inspectMode(app, cache, locks, true);
+    }
+
+    fn inspectMode(app: c.App, cache: c.Dir, locks: ?*Locks, track_records: bool) !Snapshot {
         const h = try cache.openDir(app.io, "h", c.open_options);
         defer h.close(app.io);
         var snapshot: Snapshot = .{};
@@ -114,7 +148,20 @@ pub const Snapshot = struct {
             }
             try buffer.resize(app.alloc, @intCast(st.size));
             if (try file.readPositionalAll(app.io, buffer.items, 0) != st.size) return error.IncompleteManifest;
-            try snapshot.parse(app.alloc, entry.name[0..32].*, buffer.items);
+            const key = entry.name[0..32].*;
+            if (track_records) {
+                var deps: std.ArrayList(Hash) = .empty;
+                const output = try snapshot.parseRecord(app.alloc, key, buffer.items, &deps);
+                try snapshot.records.append(app.alloc, .{
+                    .key = key,
+                    .output = output,
+                    .mtime = st.mtime.nanoseconds,
+                    .size = st.size,
+                    .deps = deps.items,
+                });
+            } else {
+                try snapshot.parse(app.alloc, key, buffer.items);
+            }
         }
         if (snapshot.complete == 0) {
             if (snapshot.empty != 0) return error.IncompleteManifest;

@@ -16,13 +16,19 @@ pub const Mode = union(enum) {
     stats,
     preview,
     apply,
-    automatic: struct { policy: schedule.Policy, started: std.Io.Timestamp },
+    automatic: struct {
+        policy: schedule.Policy,
+        started: std.Io.Timestamp,
+        pruned: objects.Prune = .{},
+    },
 };
 
 const Inode = std.Io.File.INode;
 const reset = ".last-reset";
 const trash = ".removing";
 const recent = 6 * c.hour;
+const reset_cooldown = 1 * c.hour;
+const emergency_cooldown = 15 * 60;
 
 fn coldRecorded(app: c.App, dir: Dir, inode: Inode) bool {
     const data = (index.read(app, dir, store.cold_size) catch return false) orelse return false;
@@ -68,7 +74,7 @@ const Decision = enum {
             .oversized => "project exceeds budget",
             .within_budget => "within budget",
             .recent_use => "used within 6h",
-            .cooldown => "reset within 6h",
+            .cooldown => "reset recently",
             .cold_build => "cold build already reaches budget",
         };
     }
@@ -76,15 +82,15 @@ const Decision = enum {
 
 // Immediately prune unreferenced local o/<hash> directories for a single
 // project after a successful build so repeated edits do not accumulate dead outputs.
-pub fn pruneProject(app: c.App, desc: store.Description) !void {
-    const dir = try store.openEntry(app, desc, false) orelse return;
+pub fn pruneProject(app: c.App, desc: store.Description) !objects.Prune {
+    const dir = try store.openEntry(app, desc, false) orelse return .{};
     defer dir.close(app.io);
-    if (!try store.lockFile(dir).tryLock(app.io, .exclusive)) return;
-    const info = store.verify(app, dir, desc.key) catch return;
-    if (!c.eq(info.name, desc.name) or !manifest.supported(info.version)) return;
-    const local = dir.openDir(app.io, "local", c.open_options) catch return;
+    if (!try store.lockFile(dir).tryLock(app.io, .exclusive)) return .{};
+    const info = store.verify(app, dir, desc.key) catch return .{};
+    if (!c.eq(info.name, desc.name) or !manifest.supported(info.version)) return .{};
+    const local = dir.openDir(app.io, "local", c.open_options) catch return .{};
     defer local.close(app.io);
-    _ = try objects.pruneOrphans(app, local, true, false);
+    return objects.pruneOrphans(app, local, true, false);
 }
 
 const Entry = struct {
@@ -97,6 +103,10 @@ const Entry = struct {
     trace: ?usage.Summary = null,
     skipped: bool = false,
 
+    fn cap(self: Entry, limit: u64) u64 {
+        return if (self.cold >= limit) self.cold +| limit else limit;
+    }
+
     fn decide(self: Entry, now: i64, limit: u64, total: u64, low: bool) Decision {
         const idle = now - self.info.used.toSeconds();
         if (idle >= 7 * c.day) return .expired;
@@ -104,12 +114,17 @@ const Entry = struct {
         if (!low and total <= limit) return .within_budget;
         if (idle >= recent and (low or total > self.bytes)) return if (low) .low_space else .budget;
         if (self.bytes <= limit) return .recent_use;
-        if (self.last_reset) |stamp| {
-            if (stamp <= now and now - stamp < recent) return .cooldown;
-        }
         // A cold build can itself exceed the entire store budget. Allow one
         // budget's worth of growth before another reset would be useful.
         if (self.cold >= limit and self.bytes <= self.cold +| limit) return .cold_build;
+        if (self.last_reset) |stamp| {
+            if (stamp <= now) {
+                const since = now - stamp;
+                const hard = self.cap(limit) +| limit;
+                const wait: i64 = if (low or self.bytes > hard) emergency_cooldown else reset_cooldown;
+                if (since < wait) return .cooldown;
+            }
+        }
         return .oversized;
     }
 
@@ -307,24 +322,51 @@ const Sweep = struct {
         const local = dir.openDir(app.io, "local", c.open_options) catch return;
         defer local.close(app.io);
         const pruned = try objects.pruneOrphans(app, local, self.mode != .preview, self.explain);
-        if (pruned.count == 0) return;
-        const reclaimed = @min(entry.bytes, pruned.bytes);
-        entry.bytes -= reclaimed;
-        self.total -= reclaimed;
-        self.removed += reclaimed;
-        self.metrics.pruned_outputs += pruned.count;
-        if (self.mode == .preview) {
-            self.shortfall -|= reclaimed;
-        } else if (self.shortfall > 0) {
-            self.shortfall = disk.Space.measure(app, self.minimum).shortfall();
+        if (pruned.count > 0) {
+            const reclaimed = @min(entry.bytes, pruned.bytes);
+            entry.bytes -= reclaimed;
+            self.total -= reclaimed;
+            self.removed += reclaimed;
+            self.metrics.pruned_outputs += pruned.count;
+            if (self.mode == .preview) {
+                self.shortfall -|= reclaimed;
+            } else if (self.shortfall > 0) {
+                self.shortfall = disk.Space.measure(app, self.minimum).shortfall();
+            }
+            if (self.mode != .automatic) try app.print("{s} {d:.1} MiB  {s}  {d} unreferenced output{s}\n", .{
+                if (self.mode == .preview) "Would prune" else "Pruned",
+                c.sizeMiB(reclaimed),
+                entry.info.label,
+                pruned.count,
+                if (pruned.count == 1) "" else "s",
+            });
         }
-        if (self.mode != .automatic) try app.print("{s} {d:.1} MiB  {s}  {d} unreferenced output{s}\n", .{
-            if (self.mode == .preview) "Would prune" else "Pruned",
-            c.sizeMiB(reclaimed),
-            entry.info.label,
-            pruned.count,
-            if (pruned.count == 1) "" else "s",
-        });
+        const project_cap = entry.cap(self.limit);
+        if (entry.bytes > project_cap) {
+            const trimmed = try objects.trimManifests(app, local, entry.bytes - project_cap, self.mode != .preview);
+            if (trimmed.manifests > 0) {
+                const reclaimed = @min(entry.bytes, trimmed.bytes);
+                entry.bytes -= reclaimed;
+                self.total -= reclaimed;
+                self.removed += reclaimed;
+                self.metrics.pruned_outputs += trimmed.outputs;
+                self.metrics.trimmed_manifests += trimmed.manifests;
+                if (self.mode == .preview) {
+                    self.shortfall -|= reclaimed;
+                } else if (self.shortfall > 0) {
+                    self.shortfall = disk.Space.measure(app, self.minimum).shortfall();
+                }
+                if (self.mode != .automatic) try app.print("{s} {d:.1} MiB  {s}  {d} old manifest{s}, {d} output{s}\n", .{
+                    if (self.mode == .preview) "Would trim" else "Trimmed",
+                    c.sizeMiB(reclaimed),
+                    entry.info.label,
+                    trimmed.manifests,
+                    if (trimmed.manifests == 1) "" else "s",
+                    trimmed.outputs,
+                    if (trimmed.outputs == 1) "" else "s",
+                });
+            }
+        }
     }
 
     fn sweep(self: *Sweep, entries: []Entry) !void {
@@ -404,7 +446,10 @@ pub fn run(app: c.App, mode: Mode, explain: bool) !void {
     const entries = try collector.inventory();
     // Reuse the locked inventory when a pressure check needs a full sweep.
     if (action == .probe and collector.total <= limit and collector.shortfall == 0) return schedule.record(app, root, null);
-    const before = collector.total;
+    const pre_pruned: objects.Prune = if (mode == .automatic) mode.automatic.pruned else .{};
+    const before = collector.total + pre_pruned.bytes;
+    collector.removed += pre_pruned.bytes;
+    collector.metrics.pruned_outputs += pre_pruned.count;
     try collector.sweep(entries);
     if (mode == .stats) try schedule.report(app, root, now);
     if (mode == .preview and collector.shortfall > 0)
@@ -460,13 +505,18 @@ test "low disk space evicts idle caches while protecting recent use, cooldown an
     item.bytes = 20;
     item.cold = 10;
     item.last_reset = 0;
-    try std.testing.expectEqual(Decision.cooldown, item.decide(recent - 1, 10, 20, true));
+    try std.testing.expectEqual(Decision.cold_build, item.decide(emergency_cooldown - 1, 10, 20, true));
     try std.testing.expectEqual(Decision.low_space, item.decide(recent, 10, 20, true));
-    try std.testing.expectEqual(Decision.cooldown, item.decide(recent - 1, 10, 20, false));
+    try std.testing.expectEqual(Decision.cold_build, item.decide(reset_cooldown - 1, 10, 20, false));
     try std.testing.expectEqual(Decision.cold_build, item.decide(recent, 10, 20, false));
-    item.last_reset = null;
-    try std.testing.expectEqual(Decision.cold_build, item.decide(recent - 1, 10, 20, true));
-    item.bytes += 1;
-    try std.testing.expectEqual(Decision.oversized, item.decide(recent - 1, 10, 21, true));
-    try std.testing.expectEqual(Decision.oversized, item.decide(recent, 10, 21, false));
+    // Above cold + limit: 1h normal cooldown, 15m under low space or above hard ceiling.
+    item.bytes = 21;
+    try std.testing.expectEqual(Decision.cooldown, item.decide(emergency_cooldown - 1, 10, 21, true));
+    try std.testing.expectEqual(Decision.oversized, item.decide(emergency_cooldown, 10, 21, true));
+    try std.testing.expectEqual(Decision.cooldown, item.decide(reset_cooldown - 1, 10, 21, false));
+    try std.testing.expectEqual(Decision.oversized, item.decide(reset_cooldown, 10, 21, false));
+    // Hard ceiling (cap + limit = 30): breaches 1h cooldown after 15m even when disk is not low.
+    item.bytes = 31;
+    try std.testing.expectEqual(Decision.cooldown, item.decide(emergency_cooldown - 1, 10, 31, false));
+    try std.testing.expectEqual(Decision.oversized, item.decide(emergency_cooldown, 10, 31, false));
 }

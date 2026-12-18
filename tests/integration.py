@@ -515,9 +515,17 @@ echo "$ZIG_LOCAL_CACHE_DIR"
         self.assertEqual(local.parent.stat().st_ino, anchor)
         self.assertEqual(self.register("big"), local)
         payload(local, 2 * 1024**2)
-        self.assertIn("reset within 6h", self.cli("gc", "--apply", "--explain"))
+        self.assertIn("reset recently", self.cli("gc", "--apply", "--explain"))
         self.register("big")
-        age(local.parent / ".last-reset", 6 * 3600)
+        # Hard ceiling (> cap + limit) breaches 1h cooldown after 15 minutes.
+        payload(local, 3 * 1024**2)
+        age(local.parent / ".last-reset", 15 * 60)
+        self.cli("build", cwd=self.base / "big")
+        self.assertFalse(local.exists())
+        self.assertFalse((local.parent / ".cold-size").exists())
+        self.assertEqual(self.register("big"), local)
+        payload(local, 2 * 1024**2)
+        age(local.parent / ".last-reset", 3600)
         self.cli("build", cwd=self.base / "big")
         self.assertFalse(local.exists())
         self.assertFalse((local.parent / ".cold-size").exists())
@@ -1674,6 +1682,36 @@ echo "$ZIG_LOCAL_CACHE_DIR"
             seen.append(exes[0])
         self.assertEqual(len(set(seen)), 3)
         self.assertRegex(self.cli("build", "--summary", "all", cwd=repo, real=True), r"compile exe edits .*cached")
+
+    def test_oversized_project_trims_oldest_manifests_before_whole_reset(self):
+        repo = self.base / "modes"
+        repo.mkdir()
+        subprocess.run(["zig", "init"], cwd=repo, env=self.env, check=True, capture_output=True)
+        self.cli("build", cwd=repo, real=True)
+        local = next(self.store.glob("*/local"))
+        # Age the Debug build's manifests so ReleaseSmall becomes the newest wave.
+        for mf in (local / "h").iterdir():
+            if mf.name != "timestamp":
+                age(mf, 600)
+        debug_exe = next((local / "o").glob("*/modes")).parent
+        self.cli("build", "-Doptimize=ReleaseSmall", cwd=repo, real=True)
+        release_exe = next(p.parent for p in (local / "o").glob("*/modes") if p.parent != debug_exe)
+        # Inflate the old Debug output so the project exceeds a 20 MiB budget
+        # (cold build is ~16-17 MiB, below the 20 MiB cap).
+        payload(debug_exe, 20 * 1024**2)
+        preview = self.cli("gc", "--explain", ZCACHE_MAX_MIB="20")
+        self.assertIn("Would trim", preview)
+        self.assertNotIn("Would remove", preview)
+        self.assertTrue(debug_exe.exists() and release_exe.exists())
+        result = self.cli("gc", "--apply", "--explain", ZCACHE_MAX_MIB="20")
+        self.assertIn("Trimmed", result)
+        self.assertTrue(local.exists())
+        self.assertFalse(debug_exe.exists())
+        self.assertTrue(release_exe.exists())
+        self.assertRegex(
+            self.cli("build", "-Doptimize=ReleaseSmall", "--summary", "all", cwd=repo, real=True),
+            r"compile exe modes .*cached",
+        )
 
     def test_real_build_worktree_reset_and_warm_rebuild(self):
         self.env.update(ZCACHE_MAX_MIB="1", ZCACHE_WORKTREES="1")
