@@ -15,7 +15,7 @@ const endian = @import("builtin").cpu.arch.endian();
 
 // Zig writes a header, a tag array, eight bytes of data per instruction,
 // then string bytes and extra words. Never cast arbitrary input to an enum.
-fn validHeader(h: Header, size: u64) bool {
+pub fn validHeader(h: Header, size: u64) bool {
     if (h.unused != 0 or h.stat_inode == 0 or h.stat_mtime <= 0 or h.stat_size == 0 or
         h.instructions_len == 0 or h.string_bytes_len == 0 or h.extra_len < 3) return false;
     return size == @sizeOf(Header) + @as(u64, h.instructions_len) * (1 + @sizeOf(Data)) +
@@ -69,7 +69,7 @@ const References = std.AutoHashMapUnmanaged(Key, void);
 
 // Binary and legacy text manifests can coexist. Literal paths are an
 // additional veto only. Absence of a match never establishes ownership.
-fn protectPaths(refs: *References, alloc: std.mem.Allocator, bytes: c.Str) !void {
+pub fn protectPaths(refs: *References, alloc: std.mem.Allocator, bytes: c.Str) !void {
     var rest = bytes;
     while (std.mem.find(u8, rest, "z/")) |pos| {
         rest = rest[pos + 2 ..];

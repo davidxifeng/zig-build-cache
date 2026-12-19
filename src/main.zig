@@ -15,7 +15,7 @@ const disk = @import("disk.zig");
 const gc = @import("gc.zig");
 const schedule = @import("schedule.zig");
 const Str = c.Str;
-const version = "0.22.0";
+const version = "0.23.0";
 const help = "zig-cache " ++ version ++
     \\  |  Manage local Zig build caches
     \\
@@ -79,7 +79,7 @@ fn invoke(app: c.App, args: []const Str, tracing: bool) !u8 {
     }
     try cache_paths.check(app, null, args);
     const policy = try schedule.Policy.read(app);
-    _ = try app.limit();
+    const limit = try app.limit();
     _ = try disk.reserve(app);
     const compiler = try app.version();
     if (tracing and !manifest.supported(compiler)) return error.UnsupportedTrace;
@@ -120,12 +120,12 @@ fn invoke(app: c.App, args: []const Str, tracing: bool) !u8 {
         else => 1,
     };
     if (code == 0 and policy != .off) {
-        var pruned: objects.Prune = .{};
-        if (manifest.supported(compiler)) pruned = gc.pruneProject(app, desc) catch |err| blk: {
+        var post: gc.PostBuild = .{};
+        if (manifest.supported(compiler)) post = gc.pruneProject(app, desc, limit) catch |err| blk: {
             std.log.warn("orphan prune skipped ({s})", .{@errorName(err)});
             break :blk .{};
         };
-        gc.run(app, .{ .automatic = .{ .policy = policy, .started = started, .pruned = pruned } }, false) catch |err| {
+        gc.run(app, .{ .automatic = .{ .policy = policy, .started = started, .post = post } }, false) catch |err| {
             std.log.warn("automatic GC skipped ({s})", .{@errorName(err)});
         };
     }
@@ -192,7 +192,7 @@ fn command(app: c.App, args: []const Str) !u8 {
     } else if (c.eq(args[0], "doctor") and args.len <= 2) {
         try cache_paths.check(app, null, &.{});
         const ver = try app.version();
-        try app.print("zig-cache {s}\nZig {s} ({s})\nManaged root: {s}\nBudget: {d} MiB\nProject GC: prune/trim matching Zig manifests & o/, expire after 7 days, budget LRU after 6h, oversized reset cooldown 1h (15m hard/low-space)\nWorktree sharing: {s}\nManifest inspection: {s}\n", .{
+        try app.print("zig-cache {s}\nZig {s} ({s})\nManaged root: {s}\nBudget: {d} MiB\nProject GC: prune/trim matching Zig manifests, o/ & ZIR, expire after 7 days, budget LRU after 6h, oversized reset cooldown 1h (15m hard/low-space)\nWorktree sharing: {s}\nManifest inspection: {s}\n", .{
             version,
             ver,
             app.zig,

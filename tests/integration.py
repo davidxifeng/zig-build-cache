@@ -1713,6 +1713,68 @@ echo "$ZIG_LOCAL_CACHE_DIR"
             r"compile exe modes .*cached",
         )
 
+    def test_zir_watermark_trim_protects_recent_and_referenced(self):
+        local = self.register("zirproj")
+        (local / "h").mkdir()
+        (local / "z").mkdir()
+        # Reference one old ZIR file literally from h/.
+        ref_key = "b" * 32
+        (local / "h" / ("f" * 32)).write_bytes(b"\0z/" + ref_key.encode() + b"\0")
+        pad = 128 * 1024
+        header = struct.pack("=4I4Q", 1, 1 + pad, 9, 0, 42, 30, 100, 0)
+        valid = header + struct.pack("=BIHHB", 253, 2, 0, 0, 0) + bytes(pad) + struct.pack("=9I", *([0] * 9))
+        # Verify byte offset matches zir_gc.validHeader formula:
+        # 48 (Header) + 1 * (1 + 8) + (1 + pad) + 9 * 4
+        assert len(valid) == 48 + 9 + (1 + pad) + 36
+        old = local / "z" / ("a" * 32)
+        second_old = local / "z" / ("c" * 32)
+        referenced = local / "z" / ref_key
+        recent = local / "z" / ("d" * 32)
+        bad = local / "z" / ("e" * 32)
+        for path in (old, second_old, referenced, recent):
+            path.write_bytes(valid)
+        bad.write_bytes(b"not-a-zir-file")
+        for path, secs in ((old, 3 * 3600), (second_old, 2 * 3600), (referenced, 3 * 3600), (recent, 600), (bad, 3 * 3600)):
+            age(path, secs)
+        # 1 MiB budget => 256 KiB z/ soft cap (192 KiB target).
+        preview = self.cli("gc", "--explain", ZCACHE_MAX_MIB="1")
+        self.assertIn("Would trim", preview)
+        self.assertIn("old ZIR", preview)
+        self.assertTrue(old.exists() and second_old.exists())
+        result = self.cli("gc", "--apply", "--explain", ZCACHE_MAX_MIB="1")
+        self.assertIn("Trimmed", result)
+        self.assertIn("old ZIR", result)
+        self.assertFalse(old.exists())
+        self.assertFalse(second_old.exists())
+        self.assertTrue(referenced.exists() and recent.exists() and bad.exists())
+
+    def test_post_build_trim_respects_cooldown_and_breaches_hard_ceiling(self):
+        repo = self.base / "burst"
+        repo.mkdir()
+        subprocess.run(["zig", "init"], cwd=repo, env=self.env, check=True, capture_output=True)
+        self.env["ZCACHE_MAX_MIB"] = "20"
+        self.cli("build", cwd=repo, real=True)
+        local = next(self.store.glob("*/local"))
+        for mf in (local / "h").iterdir():
+            if mf.name != "timestamp":
+                age(mf, 600)
+        debug_exe = next((local / "o").glob("*/burst")).parent
+        self.cli("build", "-Doptimize=ReleaseSmall", cwd=repo, real=True)
+        release_exe = next(p.parent for p in (local / "o").glob("*/burst") if p.parent != debug_exe)
+        # Ensure the 5-minute automatic sweep stays idle so only pruneProject runs.
+        (self.store / ".last-gc").touch()
+        (local.parent / ".last-trim").touch()
+        # Slightly over cap (<= 1.5x): 60s cooldown defers trimming.
+        payload(debug_exe, 10 * 1024**2)
+        self.cli("build", "-Doptimize=ReleaseSmall", cwd=repo, real=True)
+        self.assertTrue(debug_exe.exists() and release_exe.exists())
+        # Over 1.5x cap: breaches 60s cooldown and trims immediately.
+        payload(debug_exe, 25 * 1024**2)
+        out = self.cli("build", "-Doptimize=ReleaseSmall", "--summary", "all", cwd=repo, real=True)
+        self.assertRegex(out, r"compile exe burst .*cached")
+        self.assertFalse(debug_exe.exists())
+        self.assertTrue(release_exe.exists())
+
     def test_real_build_worktree_reset_and_warm_rebuild(self):
         self.env.update(ZCACHE_MAX_MIB="1", ZCACHE_WORKTREES="1")
         repo = self.base / "demo"

@@ -3,6 +3,7 @@ const std = @import("std");
 const c = @import("common.zig");
 const manifest = @import("manifest.zig");
 const store = @import("store.zig");
+const zir_gc = @import("zir_gc.zig");
 const Str = c.Str;
 const Hash = manifest.Hash;
 const discovery = @import("discovery.zig");
@@ -17,6 +18,15 @@ pub const Trim = struct {
     outputs: usize = 0,
     bytes: u64 = 0,
 };
+
+pub const ZirTrim = struct {
+    count: usize = 0,
+    bytes: u64 = 0,
+};
+
+pub fn zirCap(limit: u64) u64 {
+    return @min(limit / 4, 512 * c.mib);
+}
 
 const Orphan = struct {
     bytes: u64,
@@ -251,6 +261,112 @@ pub fn trimManifests(app: c.App, local: c.Dir, need: u64, apply: bool) !Trim {
             result.bytes += node.size + obj_bytes;
         }
         if (!progress or result.bytes >= need) break;
+    }
+    return result;
+}
+
+const ZirCandidate = struct {
+    key: Hash,
+    stat: std.Io.File.Stat,
+
+    fn older(_: void, a: ZirCandidate, b: ZirCandidate) bool {
+        if (a.stat.mtime.nanoseconds == b.stat.mtime.nanoseconds) return std.mem.lessThan(u8, &a.key, &b.key);
+        return a.stat.mtime.nanoseconds < b.stat.mtime.nanoseconds;
+    }
+};
+
+fn zirReferences(app: c.App, local: c.Dir, locks: *manifest.Locks) !std.AutoHashMapUnmanaged(Hash, void) {
+    var refs: std.AutoHashMapUnmanaged(Hash, void) = .empty;
+    const h = local.openDir(app.io, "h", c.open_options) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return refs,
+        else => return err,
+    };
+    defer h.close(app.io);
+    var iter = h.iterate();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(app.alloc);
+    while (try iter.next(app.io)) |entry| {
+        if (entry.kind != .file) return error.InvalidManifest;
+        if (c.eq(entry.name, "timestamp")) continue;
+        if (!c.isHash(entry.name)) return error.InvalidManifest;
+        locks.prepare();
+        const file = try h.openFile(app.io, entry.name, .{
+            .follow_symlinks = false,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+        });
+        errdefer file.close(app.io);
+        try locks.files.append(app.alloc, file);
+        const st = try file.stat(app.io);
+        if (st.kind != .file or st.nlink != 1 or st.size > 32 * c.mib) return error.InvalidManifest;
+        try refs.put(app.alloc, entry.name[0..32].*, {});
+        if (st.size == 0) continue;
+        try buf.resize(app.alloc, @intCast(st.size));
+        if (try file.readPositionalAll(app.io, buf.items, 0) != st.size) return error.IncompleteManifest;
+        try zir_gc.protectPaths(&refs, app.alloc, buf.items);
+    }
+    return refs;
+}
+
+// Reclaim the oldest rebuildable ZIR files (at least 1 hour old) when z/
+// exceeds its soft cap (with 75% hysteresis) or when the project remains over
+// its budget cap after manifest trimming.
+pub fn trimZir(app: c.App, local: c.Dir, now: i64, cap: u64, extra_need: u64, apply: bool) !ZirTrim {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var scoped = app;
+    scoped.alloc = arena.allocator();
+    const io = scoped.io;
+    const z = local.openDir(io, "z", c.open_options) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return .{},
+        else => return err,
+    };
+    defer z.close(io);
+    var candidates: std.ArrayList(ZirCandidate) = .empty;
+    var total: u64 = 0;
+    var iter = z.iterate();
+    while (try iter.next(io)) |entry| {
+        if (entry.kind != .file or !c.isHash(entry.name)) continue;
+        const st = z.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+        if (st.kind != .file or st.nlink != 1) continue;
+        total += st.size;
+        try candidates.append(scoped.alloc, .{ .key = entry.name[0..32].*, .stat = st });
+    }
+    const cap_need = if (total > cap) total -| (cap * 3 / 4) else 0;
+    const need = @max(cap_need, extra_need);
+    if (need == 0) return .{};
+
+    var locks: manifest.Locks = .{};
+    defer locks.release(scoped);
+    const refs = zirReferences(scoped, local, &locks) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => return err,
+        else => return .{},
+    };
+    std.mem.sort(ZirCandidate, candidates.items, {}, ZirCandidate.older);
+    const cutoff = now - c.hour;
+    var result: ZirTrim = .{};
+    for (candidates.items) |cand| {
+        if (result.bytes >= need) break;
+        if (cand.stat.mtime.toSeconds() > cutoff) continue;
+        if (refs.contains(cand.key)) continue;
+        const file = z.openFile(io, &cand.key, .{
+            .follow_symlinks = false,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+        }) catch continue;
+        defer file.close(io);
+        const st = file.stat(io) catch continue;
+        if (st.kind != .file or st.nlink != 1 or !c.sameStat(cand.stat, st)) continue;
+        var header: std.zig.Zir.Header = undefined;
+        if ((file.readPositionalAll(io, std.mem.asBytes(&header), 0) catch continue) != @sizeOf(std.zig.Zir.Header)) continue;
+        if (!zir_gc.validHeader(header, st.size)) continue;
+        if (apply) {
+            const current = z.statFile(io, &cand.key, .{ .follow_symlinks = false }) catch continue;
+            if (!c.sameStat(st, current)) continue;
+            z.deleteFile(io, &cand.key) catch continue;
+        }
+        result.count += 1;
+        result.bytes += st.size;
     }
     return result;
 }

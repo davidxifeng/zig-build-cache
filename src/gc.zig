@@ -12,6 +12,16 @@ const usage = @import("usage.zig");
 const Str = c.Str;
 const Dir = c.Dir;
 
+pub const PostBuild = struct {
+    pruned: objects.Prune = .{},
+    trimmed: objects.Trim = .{},
+    zir: objects.ZirTrim = .{},
+
+    pub fn removedBytes(self: PostBuild) u64 {
+        return self.pruned.bytes +| self.trimmed.bytes +| self.zir.bytes;
+    }
+};
+
 pub const Mode = union(enum) {
     stats,
     preview,
@@ -19,16 +29,18 @@ pub const Mode = union(enum) {
     automatic: struct {
         policy: schedule.Policy,
         started: std.Io.Timestamp,
-        pruned: objects.Prune = .{},
+        post: PostBuild = .{},
     },
 };
 
 const Inode = std.Io.File.INode;
 const reset = ".last-reset";
+const trim_stamp = ".last-trim";
 const trash = ".removing";
 const recent = 6 * c.hour;
 const reset_cooldown = 1 * c.hour;
 const emergency_cooldown = 15 * 60;
+const trim_cooldown = 60;
 
 fn coldRecorded(app: c.App, dir: Dir, inode: Inode) bool {
     const data = (index.read(app, dir, store.cold_size) catch return false) orelse return false;
@@ -80,9 +92,18 @@ const Decision = enum {
     }
 };
 
+fn trimCooldownActive(app: c.App, dir: Dir, now: i64) bool {
+    const st = dir.statFile(app.io, trim_stamp, .{ .follow_symlinks = false }) catch return false;
+    if (st.kind != .file or st.nlink != 1) return false;
+    const stamp = st.mtime.toSeconds();
+    return stamp <= now and now - stamp < trim_cooldown;
+}
+
 // Immediately prune unreferenced local o/<hash> directories for a single
-// project after a successful build so repeated edits do not accumulate dead outputs.
-pub fn pruneProject(app: c.App, desc: store.Description) !objects.Prune {
+// project after a successful build. When the project still exceeds its cap,
+// also trim oldest leaf manifests (throttled to 60s unless > 1.5x cap) and
+// overflow ZIR files so back-to-back builds never spike unboundedly.
+pub fn pruneProject(app: c.App, desc: store.Description, limit: u64) !PostBuild {
     const dir = try store.openEntry(app, desc, false) orelse return .{};
     defer dir.close(app.io);
     if (!try store.lockFile(dir).tryLock(app.io, .exclusive)) return .{};
@@ -90,7 +111,27 @@ pub fn pruneProject(app: c.App, desc: store.Description) !objects.Prune {
     if (!c.eq(info.name, desc.name) or !manifest.supported(info.version)) return .{};
     const local = dir.openDir(app.io, "local", c.open_options) catch return .{};
     defer local.close(app.io);
-    return objects.pruneOrphans(app, local, true, false);
+    var post: PostBuild = .{};
+    post.pruned = try objects.pruneOrphans(app, local, true, false);
+    const bytes = app.size(local) catch return post;
+    const inode = (local.stat(app.io) catch return post).inode;
+    const cold = coldBytes(app, dir, inode) catch 0;
+    const project_cap = if (cold >= limit) cold +| limit else limit;
+    if (bytes <= project_cap) return post;
+    const now = app.now();
+    if (trimCooldownActive(app, dir, now) and bytes <= project_cap +| (project_cap / 2)) return post;
+    post.trimmed = try objects.trimManifests(app, local, bytes - project_cap, true);
+    const remaining = bytes -| post.trimmed.bytes;
+    if (remaining > project_cap) {
+        post.zir = try objects.trimZir(app, local, now, objects.zirCap(limit), remaining - project_cap, true);
+    }
+    if (dir.createFileAtomic(app.io, trim_stamp, .{ .replace = true })) |created| {
+        var f = created;
+        defer f.deinit(app.io);
+        f.replace(app.io) catch {};
+    } else |_| {}
+    store.lockFile(dir).setTimestamps(app.io, .{ .modify_timestamp = .{ .new = info.used } }) catch {};
+    return post;
 }
 
 const Entry = struct {
@@ -294,6 +335,7 @@ const Sweep = struct {
             try dir.renamePreserve("local", dir, trash, app.io);
             dir.deleteFile(app.io, store.origin) catch |err| if (err != error.FileNotFound) return err;
             dir.deleteFile(app.io, store.cold_size) catch |err| if (err != error.FileNotFound) return err;
+            dir.deleteFile(app.io, trim_stamp) catch |err| if (err != error.FileNotFound) return err;
             try self.finishRemoval(dir, entry.info);
         }
         switch (decision) {
@@ -366,6 +408,27 @@ const Sweep = struct {
                     if (trimmed.outputs == 1) "" else "s",
                 });
             }
+        }
+        const extra = if (entry.bytes > project_cap) entry.bytes - project_cap else 0;
+        const zir = try objects.trimZir(app, local, self.now, objects.zirCap(self.limit), extra, self.mode != .preview);
+        if (zir.count > 0) {
+            const reclaimed = @min(entry.bytes, zir.bytes);
+            entry.bytes -= reclaimed;
+            self.total -= reclaimed;
+            self.removed += reclaimed;
+            self.metrics.trimmed_zir += zir.count;
+            if (self.mode == .preview) {
+                self.shortfall -|= reclaimed;
+            } else if (self.shortfall > 0) {
+                self.shortfall = disk.Space.measure(app, self.minimum).shortfall();
+            }
+            if (self.mode != .automatic) try app.print("{s} {d:.1} MiB  {s}  {d} old ZIR file{s}\n", .{
+                if (self.mode == .preview) "Would trim" else "Trimmed",
+                c.sizeMiB(reclaimed),
+                entry.info.label,
+                zir.count,
+                if (zir.count == 1) "" else "s",
+            });
         }
     }
 
@@ -446,10 +509,13 @@ pub fn run(app: c.App, mode: Mode, explain: bool) !void {
     const entries = try collector.inventory();
     // Reuse the locked inventory when a pressure check needs a full sweep.
     if (action == .probe and collector.total <= limit and collector.shortfall == 0) return schedule.record(app, root, null);
-    const pre_pruned: objects.Prune = if (mode == .automatic) mode.automatic.pruned else .{};
-    const before = collector.total + pre_pruned.bytes;
-    collector.removed += pre_pruned.bytes;
-    collector.metrics.pruned_outputs += pre_pruned.count;
+    const post: PostBuild = if (mode == .automatic) mode.automatic.post else .{};
+    const post_bytes = post.removedBytes();
+    const before = collector.total + post_bytes;
+    collector.removed += post_bytes;
+    collector.metrics.pruned_outputs += post.pruned.count + post.trimmed.outputs;
+    collector.metrics.trimmed_manifests += post.trimmed.manifests;
+    collector.metrics.trimmed_zir += post.zir.count;
     try collector.sweep(entries);
     if (mode == .stats) try schedule.report(app, root, now);
     if (mode == .preview and collector.shortfall > 0)

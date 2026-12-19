@@ -1,6 +1,6 @@
 .{
     .name = .zig_cache,
-    .version = "0.22.0",
+    .version = "0.23.0",
     .fingerprint = 0x788cb2c6b008d7c9,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
